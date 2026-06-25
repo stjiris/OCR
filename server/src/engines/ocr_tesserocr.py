@@ -1,4 +1,5 @@
 import math
+import os
 import tempfile
 from os import remove
 
@@ -66,6 +67,7 @@ def get_structure(
     lang: str,
     config: dict | str,
     doc_path: str = "",
+    outputs_path: str = "",
     output_types: list[str] | None = None,
     segment_box: tuple | list[tuple] | None = None,
     single_page: bool = False,
@@ -76,12 +78,16 @@ def get_structure(
     :param page: The PIL image of the page, or its path.
     :param lang: The string of languages to use.
     :param config: OCR configuration options (dict).
-    :param doc_path: Path to the folder of the document being OCR'd.
+    :param doc_path: Path to the folder of the document being OCR'd (in _files).
+    :param outputs_path: Path to the outputs folder (in _outputs) for writing temp/output files.
     :param output_types: List of output types to auto-generate if the document being OCR'd only has one page.
     :param segment_box: Optional bounding box for a segment (left, top, right, bottom) or list of boxes.
     :param single_page: Whether this is the only page of the document being analysed. If yes, some result files can be immediately outputted.
     :return: Extracted text structure in the form of lines and words.
     """
+    # Use outputs_path if provided, otherwise fall back to doc_path (for backwards compatibility)
+    if not outputs_path:
+        outputs_path = doc_path
     # Ensure config is a dict, use defaults if not
     if not isinstance(config, dict):
         config = {
@@ -96,13 +102,28 @@ def get_structure(
         psm=INT_TO_PSM[config.get("segmentMode", 3)],
         variables=config.get("otherParams", {}),
     )
-    api.SetVariable("thresholding_method", str(config.get("thresholdMethod", 0)))
+    
+    # If preprocessing already thresholded the image, bypass Tesseract thresholding
+    # This prevents double-thresholding which can degrade quality
+    preprocessing = config.get("preprocessing", {})
+    if preprocessing.get("enabled", True) and preprocessing.get("threshold_method", "adaptive_gaussian") != "none":
+        # Preprocessing already created binary image, tell Tesseract to skip thresholding
+        api.SetVariable("thresholding_method", "-1")  # Disable Tesseract thresholding
+    else:
+        # Use Tesseract's thresholding
+        api.SetVariable("thresholding_method", str(config.get("thresholdMethod", 0)))
+    
     api.SetVariable("user_defined_dpi", str(config.get("dpi", 0)))
 
     raw_results_paths = []
     if segment_box:
         if isinstance(page, str):
             page = Image.open(page)  # get file descriptor
+        
+        # Convert palette mode images to RGB to avoid Tesseract crashes
+        if page.mode == 'P':
+            page = page.convert('RGB')
+        
         api.SetImage(page)
 
         if isinstance(segment_box, list):  # Batch multiple segments
@@ -115,8 +136,11 @@ def get_structure(
                     "width": math.ceil(box[2] - box[0]),
                     "height": math.ceil(box[3] - box[1]),
                 }
+                
                 api.SetRectangle(**coords)
+                
                 hocr = etree.fromstring(api.GetHOCRText(0), html.XHTMLParser())
+                
                 # TesserOCR result coordinates are relative to original page edges, not segment edges.
                 # No need to reposition the results according to segment coordinates.
                 results.append(parse_hocr(hocr, segment_box=None))
@@ -136,6 +160,9 @@ def get_structure(
     elif not single_page:
         if isinstance(page, str):
             page = Image.open(page)  # get file descriptor
+        # Convert palette mode images to RGB to avoid Tesseract crashes
+        if page.mode == 'P':
+            page = page.convert('RGB')
         api.SetImage(page)
         hocr = etree.fromstring(api.GetHOCRText(0), html.XHTMLParser())
 
@@ -172,7 +199,9 @@ def get_structure(
         if output_types is None or len(output_types) == 0:
             output_types = ["hocr"]
 
-        output_base = f"{doc_path}/_export/_temp"
+        # Ensure outputs directory exists and use it for temp files
+        os.makedirs(outputs_path, exist_ok=True)
+        output_base = f"{outputs_path}/_temp"
         extensions = [ext for ext in output_types if ext in TESSERACT_OUTPUTS]
         if "hocr" not in extensions:
             extensions.append(
@@ -268,10 +297,10 @@ def verify_params(config):
             if output_format not in OUTPUTS:
                 errors.append(f'Formato de resultado: "{config["outputs"]}"')
 
-    if "dpi" in config and not isinstance(config["dpi"], (int, str)):
+    if "dpi" in config and config["dpi"] is not None and not isinstance(config["dpi"], (int, str)):
         errors.append(f'DPI: "{config["dpi"]}"')
 
-    if "otherParams" in config and not isinstance(config["otherParams"], dict):
+    if "otherParams" in config and config["otherParams"] is not None and not isinstance(config["otherParams"], dict):
         errors.append(f'Outros parâmetros: "{config["otherParams"]}"')
 
     return len(errors) == 0, errors

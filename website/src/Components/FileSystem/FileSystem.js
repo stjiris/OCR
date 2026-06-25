@@ -1,6 +1,9 @@
 import React from 'react';
 import axios from 'axios';
 import dayjs from 'dayjs';
+import { Link } from 'react-router';
+
+import { withTranslation } from "react-i18next";
 
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
@@ -17,6 +20,12 @@ import Typography from "@mui/material/Typography";
 import CreateNewFolderIcon from "@mui/icons-material/CreateNewFolder";
 import LockIcon from "@mui/icons-material/Lock";
 import NoteAddIcon from "@mui/icons-material/NoteAdd";
+import SyncIcon from "@mui/icons-material/Sync";
+import FlashOnIcon from '@mui/icons-material/FlashOn';
+import GridViewIcon from '@mui/icons-material/GridView';
+import ViewListIcon from '@mui/icons-material/ViewList';
+import IconButton from '@mui/material/IconButton';
+import Tooltip from '@mui/material/Tooltip';
 
 import visuallyHidden from "@mui/utils/visuallyHidden";
 
@@ -29,17 +38,22 @@ import OcrMenu from 'Components/OcrMenu/OcrMenu';
 import LayoutMenu from 'Components/LayoutMenu/LayoutMenu';
 import EditingMenu from 'Components/EditingMenu/EditingMenu';
 import FolderMenu from 'Components/Form/FolderMenu';
+import SyncMenu from 'Components/Form/SyncMenu';
 import OcrPopup from 'Components/Form/OcrPopup';
 import DeletePopup from 'Components/Form/DeletePopup';
 import PrivateSpaceMenu from 'Components/Form/PrivateSpaceMenu';
 import DocumentRow from "./DocumentRow";
 import FolderRow from "./FolderRow";
+import DocumentCard from "./DocumentCard";
+import FolderCard from "./FolderCard";
+import FileGridView from "./FileGridView";
 import ReturnButton from './ReturnButton';
+import { MODEL, UN_ARMS, STJ } from 'App';
 
 dayjs.extend(customParseFormat);
 
 const UPDATE_PERIOD_SECONDS = 15;
-const UPLOAD_UPDATE_SECONDS = 5;
+const UPLOAD_UPDATE_SECONDS = 2;  // More frequent updates during upload (was 5)
 const STUCK_CHECK_PERIOD_SECONDS = 2 * 60;  // check for stuck uploads every 2 minutes
 const STUCK_UPLOAD_TIMEOUT_MINUTES = 4; // files still not ready for OCR after these minutes are considered stuck
 
@@ -76,11 +90,15 @@ class FileExplorer extends React.Component {
             components: [],
             order: "asc",
             orderBy: "name",
+            viewMode: localStorage.getItem('fileViewMode') || 'grid', // 'grid' or 'list'
 
             fetched: false,
         }
+        
+        this.handleViewModeChange = this.handleViewModeChange.bind(this);
 
         this.folderMenu = React.createRef();
+        this.syncMenu = React.createRef();
         this.ocrPopup = React.createRef();
         this.deletePopup = React.createRef();
         this.privateSpaceMenu = React.createRef();
@@ -104,11 +122,14 @@ class FileExplorer extends React.Component {
         this.deleteItem = this.deleteItem.bind(this);
         this.getOriginalFile = this.getOriginalFile.bind(this);
         this.getDocument = this.getDocument.bind(this);
+        this.getDocumentUncompressed = this.getDocumentUncompressed.bind(this);
         this.getEntities = this.getEntities.bind(this);
         this.requestEntities = this.requestEntities.bind(this);
         this.getImages = this.getImages.bind(this);
         this.editText = this.editText.bind(this);
         this.performOCR = this.performOCR.bind(this);
+        this.cancelOCR = this.cancelOCR.bind(this);
+        this.cancelFolderOCR = this.cancelFolderOCR.bind(this);
         this.configureOCR = this.configureOCR.bind(this);
         this.indexFile = this.indexFile.bind(this);
         this.removeIndexFile = this.removeIndexFile.bind(this);
@@ -126,11 +147,51 @@ class FileExplorer extends React.Component {
 
         // functions for menus
         this.fetchFiles = this.fetchFiles.bind(this);
+        
+        // keyboard shortcuts
+        this.setupKeyboardShortcuts = this.setupKeyboardShortcuts.bind(this);
+        this.handleKeyDown = this.handleKeyDown.bind(this);
+    }
+    
+    setupKeyboardShortcuts() {
+        // Setup keyboard event listeners
+        document.addEventListener('keydown', this.handleKeyDown);
+    }
+    
+    handleKeyDown(event) {
+        // Skip if in menu or typing in input field
+        if (this.props.ocrMenu || this.props.layoutMenu || this.props.editingMenu) return;
+        if (event.target.tagName === 'INPUT' || event.target.tagName === 'TEXTAREA') return;
+        
+        const isMac = navigator.platform.toUpperCase().indexOf('MAC') >= 0;
+        const modifier = isMac ? event.metaKey : event.ctrlKey;
+        
+        // Ctrl/Cmd + U: Upload file
+        if (modifier && event.key === 'u') {
+            event.preventDefault();
+            if (this.props.current_folder !== "" || this.props._private) {
+                this.createFile();
+            }
+        }
+        
+        // Ctrl/Cmd + N: New folder
+        if (modifier && event.key === 'n') {
+            event.preventDefault();
+            this.createFolder();
+        }
+        
+        // Escape: Close menus if any
+        if (event.key === 'Escape') {
+            // Will be handled by individual menu components
+        }
     }
 
     componentDidMount() {
          // Fetch the files and info from the server
         this.fetchFileSystem();
+
+        // Setup keyboard shortcuts
+        this.setupKeyboardShortcuts();
 
         // Update the info every UPDATE_PERIOD_SECONDS seconds
         this.createFetchInfoInterval();
@@ -164,7 +225,9 @@ class FileExplorer extends React.Component {
             || this.state.files !== prevState.files) {                 // created/deleted document or folder
             this.displayFileSystem();
         } else if (this.state.info !== prevState.info) {  // fetched updated info
-            this.updateInfo();
+            // Regenerate components for both views to show updated status
+            // Refs don't work because components are pre-created and stored in state
+            this.displayFileSystem();
         }
     }
 
@@ -234,12 +297,14 @@ class FileExplorer extends React.Component {
      * Call after actions that create or delete documents/folders.
      */
     fetchFiles() {
+        const requestPath = this.props._private
+            ? this.props.spaceId + '/' + this.props.current_folder
+            : this.props.current_folder;
+        
         axios.get(API_URL + '/files', {
             params: {
                 _private: this.props._private,
-                path: (this.props._private
-                        ? this.props.spaceId + '/' + this.props.current_folder
-                        : this.props.current_folder)
+                path: requestPath
             }
         })
             .then(response => {
@@ -248,9 +313,13 @@ class FileExplorer extends React.Component {
                 }
                 const files = response.data['files'];
                 const info = response.data["info"];
-                this.setState({files: files, info: info, updateCount: 0});
+                this.setState({files: files, info: info, updateCount: 0}, () => {
+                    // Ensure the file list is refreshed after state update
+                    this.displayFileSystem();
+                });
             })
             .catch(err => {
+                console.error('[fetchFiles] Error:', err);
                 this.storageMenu.current.openWithMessage(err.message);
             });
     }
@@ -279,6 +348,70 @@ class FileExplorer extends React.Component {
                     throw new Error("Não foi possível obter os dados do servidor.");
                 }
                 const info = response.data["info"];
+                
+                // Check if any files are processing (uploading, preparing, or OCR)
+                // If so, start the monitoring interval if not already running
+                let anyProcessing = false;
+                for (const [path, fileInfo] of Object.entries(info)) {
+                    if (fileInfo.type === "file") {
+                        const isUploading = fileInfo.stored !== true;
+                        const isOCRing = fileInfo.ocr && 
+                                        fileInfo.pages && 
+                                        fileInfo.ocr.progress < fileInfo.pages;
+                        
+                        if (isUploading || isOCRing) {
+                            anyProcessing = true;
+                            break;
+                        }
+                    }
+                }
+                
+                // Start monitoring interval if needed
+                if (anyProcessing && !this.uploadingCheckInterval) {
+                    this.uploadingCheckInterval = setInterval(() => {
+                        axios.get(API_URL + '/info', {
+                            params: {
+                                _private: this.props._private,
+                                path: (this.props._private
+                                    ? this.props.spaceId
+                                    : this.props.current_folder)
+                            }
+                        })
+                            .then(response => {
+                                if (response.status !== 200) {
+                                    throw new Error("Não foi possível obter os dados do servidor.");
+                                }
+                                const info = response.data["info"];
+                                
+                                // Check if any files are still uploading, preparing, or performing OCR
+                                let anyProcessing = false;
+                                for (const [path, fileInfo] of Object.entries(info)) {
+                                    if (fileInfo.type === "file") {
+                                        // Check if uploading/preparing
+                                        const isUploading = fileInfo.stored !== true;
+                                        // Check if OCR is in progress
+                                        const isOCRing = fileInfo.ocr && 
+                                                        fileInfo.pages && 
+                                                        fileInfo.ocr.progress < fileInfo.pages;
+                                        
+                                        if (isUploading || isOCRing) {
+                                            anyProcessing = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                
+                                // If no files are processing, clear the interval
+                                if (!anyProcessing) {
+                                    clearInterval(this.uploadingCheckInterval);
+                                    this.uploadingCheckInterval = null;
+                                }
+                                
+                                this.setState({info: info});
+                            });
+                    }, 1000 * UPLOAD_UPDATE_SECONDS);
+                }
+                
                 this.setState({info: info, updateCount: 0});
             })
             .catch(err => {
@@ -293,6 +426,7 @@ class FileExplorer extends React.Component {
         if (this.props.ocrMenu || this.props.layoutMenu || this.props.editingMenu) return;
         // update info of rows for current folder's contents
         this.rowRefs.forEach(ref => {
+            if (!ref.current) return;
             const filename = ref.current.props.name;
             const rowInfo = this.getInfo(filename);
             ref.current.updateInfo(rowInfo);
@@ -306,15 +440,40 @@ class FileExplorer extends React.Component {
             clearInterval(this.stuckInterval);
         if (this.uploadingCheckInterval)
             clearInterval(this.uploadingCheckInterval);
+        // Remove keyboard event listener
+        document.removeEventListener('keydown', this.handleKeyDown);
     }
 
     /**
      * Open the folder menu
      */
     createFolder() {
+        console.log("[FileSystem] createFolder called");
+
         let path = this.props.current_folder;
         if (this.props._private) { path = this.props.spaceId + '/' + path }
-        this.folderMenu.current.openMenu(path);
+
+        console.log("[FileSystem] folderMenu ref:", this.folderMenu);
+
+        if (this.folderMenu.current) {
+            console.log("[FileSystem] Calling openMenu() with path:", path);
+            this.folderMenu.current.openMenu(path);
+        } else {
+            console.warn("[FileSystem] FolderMenu ref is null!");
+        }
+    }
+
+    /**
+     * Open the sync menu to import external files
+     */
+    openSyncMenu() {
+        console.log("[FileSystem] openSyncMenu called");
+        let path = this.props.current_folder;
+        if (this.props._private) { path = this.props.spaceId + '/' + path }
+
+        if (this.syncMenu.current) {
+            this.syncMenu.current.openMenu(path);
+        }
     }
 
     showStorageForm(errorMessage) {
@@ -326,6 +485,63 @@ class FileExplorer extends React.Component {
         let path = this.props.current_folder;
         if (this.props._private) { path = this.props.spaceId + '/' + path }
         this.ocrPopup.current.openMenu(path, filename, ocrTargetIsFolder, alreadyOcr, customConfig);
+    }
+
+    cancelOCR(filename) {
+        console.log('🚫 cancelOCR called with filename:', filename);
+        
+        let path = this.props.current_folder;
+        if (this.props._private) { path = this.props.spaceId + '/' + path }
+        
+        const files_path = path ? `${path}/${filename}` : filename;
+        
+        console.log('🚫 Sending cancel request with files_path:', files_path);
+        console.log('🚫 API URL:', API_URL);
+        
+        axios.post(`${API_URL}/cancel-ocr`, { files_path })
+            .then(response => {
+                console.log('🚫 Cancel response:', response.data);
+                if (response.data.success) {
+                    this.successNot.current.openNotif(this.props.t('ocr cancelled'));
+                    this.fetchFiles();
+                } else {
+                    this.errorNot.current.openNotif(this.props.t('error') + ': ' + response.data.error);
+                }
+            })
+            .catch(err => {
+                console.error('🚫 Error cancelling OCR:', err);
+                console.error('🚫 Error details:', err.response);
+                this.errorNot.current.openNotif(this.props.t('error canceling ocr'));
+            });
+    }
+
+    cancelFolderOCR(foldername) {
+        console.log('🚫 cancelFolderOCR called with foldername:', foldername);
+        
+        let path = this.props.current_folder;
+        if (this.props._private) { path = this.props.spaceId + '/' + path }
+        
+        const files_path = path ? `${path}/${foldername}` : foldername;
+        
+        console.log('🚫 Sending cancel folder request with files_path:', files_path);
+        console.log('🚫 API URL:', API_URL);
+        
+        axios.post(`${API_URL}/cancel-folder-ocr`, { files_path })
+            .then(response => {
+                console.log('🚫 Cancel folder response:', response.data);
+                if (response.data.success) {
+                    const message = `${this.props.t('ocr cancelled')} (${response.data.cancelled_documents} ${this.props.t('document')}(s))`;
+                    this.successNot.current.openNotif(message);
+                    this.fetchFiles();
+                } else {
+                    this.errorNot.current.openNotif(this.props.t('error') + ': ' + response.data.error);
+                }
+            })
+            .catch(err => {
+                console.error('🚫 Error cancelling folder OCR:', err);
+                console.error('🚫 Error details:', err.response);
+                this.errorNot.current.openNotif(this.props.t('error canceling ocr'));
+            });
     }
 
     sendChunk(i, chunk, fileName, _totalCount, _fileID, uniquePreventExit) {
@@ -348,7 +564,7 @@ class FileExplorer extends React.Component {
             if (data['success']) {
                 // Update upload status every UPLOAD_UPDATE_SECONDS seconds
                 if (!this.uploadingCheckInterval) {
-                    this.uploadingCheckInterval = setInterval((fileName) => {
+                    this.uploadingCheckInterval = setInterval(() => {
                         axios.get(API_URL + '/info', {
                             params: {
                                 _private: this.props._private,
@@ -362,19 +578,42 @@ class FileExplorer extends React.Component {
                                     throw new Error("Não foi possível obter os dados do servidor.");
                                 }
                                 const info = response.data["info"];
-                                const uploadInfo = this.getInfo(fileName)
-                                // If upload is finished, end interval
-                                if (uploadInfo["stored"]) {
-                                    clearInterval(this.uploadingCheckInterval);
+                                
+                                // Check if any files are still uploading, preparing, or performing OCR
+                                let anyProcessing = false;
+                                for (const [path, fileInfo] of Object.entries(info)) {
+                                    if (fileInfo.type === "file") {
+                                        // Check if uploading/preparing
+                                        const isUploading = fileInfo.stored !== true;
+                                        // Check if OCR is in progress
+                                        const isOCRing = fileInfo.ocr && 
+                                                        fileInfo.pages && 
+                                                        fileInfo.ocr.progress < fileInfo.pages;
+                                        
+                                        if (isUploading || isOCRing) {
+                                            anyProcessing = true;
+                                            break;
+                                        }
+                                    }
                                 }
+                                
+                                // If no files are processing, clear the interval
+                                if (!anyProcessing) {
+                                    clearInterval(this.uploadingCheckInterval);
+                                    this.uploadingCheckInterval = null;
+                                }
+                                
                                 this.setState({info: info});
-
                             });
-                    }, 1000 * UPLOAD_UPDATE_SECONDS, fileName);
+                    }, 1000 * UPLOAD_UPDATE_SECONDS);
                 }
 
                 if (i + 1 === _totalCount) {
                     window.removeEventListener('beforeunload', uniquePreventExit);
+                    // Refresh file list after last chunk is uploaded to ensure proper display
+                    setTimeout(() => {
+                        this.fetchFiles();
+                    }, 1000);
                 }
             } else {
                 this.storageMenu.current.openWithMessage(data.error);
@@ -382,7 +621,7 @@ class FileExplorer extends React.Component {
         })
         .catch(error => {
             // TODO: give feedback to user on communication error
-            this.sendChunk(i, chunk, fileName, _totalCount, _fileID);
+            this.sendChunk(i, chunk, fileName, _totalCount, _fileID, uniquePreventExit);
         });
     }
 
@@ -444,9 +683,6 @@ class FileExplorer extends React.Component {
                         window.addEventListener('beforeunload', uniquePreventExit);
                         fileName = data["filename"];  // update filename if server changed it due to name collisions
 
-                        //// Update list of files on screen after upload of first chunk
-                        this.fetchFiles();
-
                         // Send chunks
                         let startChunk = 0;
                         let endChunk = chunkSize;
@@ -456,6 +692,12 @@ class FileExplorer extends React.Component {
                             endChunk = endChunk + chunkSize;
                             this.sendChunk(i, chunk, fileName, _totalCount, _fileID, uniquePreventExit);
                         }
+                        
+                        //// Update list of files on screen after first chunk is sent
+                        // Add a delay to ensure backend has started processing the first chunk
+                        setTimeout(() => {
+                            this.fetchFiles();
+                        }, 500);
                     } else {
                         this.storageMenu.current.openWithMessage(data.error);
                     }
@@ -469,12 +711,33 @@ class FileExplorer extends React.Component {
      * Export the .txt or .pdf file
      */
     getDocument(type, file, extension, suffix="") {
-        this.successNot.current.openNotif("A transferência do ficheiro começou, por favor aguarde");
+        this.successNot.current.openNotif(this.props.t("file download started"));
 
         let path = this.props.current_folder + '/' + file;
         if (this.props._private) { path = this.props.spaceId + '/' + path }
 
-        fetch(API_URL + '/get_' + type + '?_private=' + this.props._private + '&path=' + path, {
+        fetch(API_URL + '/get_' + type + '?_private=' + this.props._private + '&path=' + encodeURIComponent(path), {
+            method: 'GET'
+        })
+        .then(response => {return response.blob()})
+        .then(data => {
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(data);
+
+            const basename = file.split('.').slice(0, -1).join('.');
+            a.download = basename + '_ocr' + suffix + '.' + extension;
+            a.click();
+            a.remove();
+        });
+    }
+
+    getDocumentUncompressed(type, file, extension, suffix="") {
+        this.successNot.current.openNotif(this.props.t("file download started"));
+
+        let path = this.props.current_folder + '/' + file;
+        if (this.props._private) { path = this.props.spaceId + '/' + path }
+
+        fetch(API_URL + '/get_' + type + '?_private=' + this.props._private + '&path=' + encodeURIComponent(path), {
             method: 'GET'
         })
         .then(response => {return response.blob()})
@@ -490,12 +753,12 @@ class FileExplorer extends React.Component {
     }
 
     getEntities(file) {
-        this.successNot.current.openNotif("A transferência do ficheiro começou, por favor aguarde");
+        this.successNot.current.openNotif(this.props.t("file download started"));
 
         let path = this.props.current_folder + '/' + file;
         if (this.props._private) { path = this.props.spaceId + '/' + path }
 
-        fetch(API_URL + '/get_entities?_private=' + this.props._private + '&path=' + path, {
+        fetch(API_URL + '/get_entities?_private=' + this.props._private + '&path=' + encodeURIComponent(path), {
             method: 'GET'
         })
         .then(response => {return response.blob()})
@@ -516,7 +779,7 @@ class FileExplorer extends React.Component {
         let path = this.props.current_folder + '/' + file;
         if (this.props._private) { path = this.props.spaceId + '/' + path }
 
-        fetch( API_URL + '/request_entities?_private=' + this.props._private + '&path=' + path, {
+        fetch( API_URL + '/request_entities?_private=' + this.props._private + '&path=' + encodeURIComponent(path), {
             method: 'GET'
         })
         .then(response => {return response.json()})
@@ -547,7 +810,7 @@ class FileExplorer extends React.Component {
                 return response.json();
             }
 
-            this.successNot.current.setMessage("O seu download vai começar em breves momentos.")
+            this.successNot.current.setMessage(this.props.t("download starting"))
             this.successNot.current.open();
             return response.blob()
         })
@@ -569,12 +832,12 @@ class FileExplorer extends React.Component {
     */
 
     getOriginalFile(file) {
-        this.successNot.current.openNotif("A transferência do ficheiro começou, por favor aguarde");
+        this.successNot.current.openNotif(this.props.t("file download started"));
 
         let path = this.props.current_folder + '/' + file;
         if (this.props._private) { path = this.props.spaceId + '/' + path }
 
-        fetch(API_URL + '/get_original?_private=' + this.props._private + '&path=' + path, {
+        fetch(API_URL + '/get_original?_private=' + this.props._private + '&path=' + encodeURIComponent(path), {
             method: 'GET'
         })
         .then(response => {return response.blob()})
@@ -593,12 +856,12 @@ class FileExplorer extends React.Component {
      * Export the .zip file
      */
     getImages(file) {
-        this.successNot.current.openNotif("A transferência do ficheiro começou, por favor aguarde");
+        this.successNot.current.openNotif(this.props.t("file download started"));
 
         let path = this.props.current_folder + '/' + file;
         if (this.props._private) { path = this.props.spaceId + '/' + path }
 
-        fetch(API_URL + '/get_images?_private=' + this.props._private + '&path=' + path, {
+        fetch(API_URL + '/get_images?_private=' + this.props._private + '&path=' + encodeURIComponent(path), {
             method: 'GET'
         })
         .then(response => {return response.blob()})
@@ -616,6 +879,16 @@ class FileExplorer extends React.Component {
      * Open the delete menu
      */
     deleteItem(filename) {
+        console.log('deleteItem called with:', filename);
+        console.log('deletePopup ref:', this.deletePopup);
+        console.log('deletePopup.current:', this.deletePopup.current);
+        
+        if (!this.deletePopup || !this.deletePopup.current) {
+            console.error('DeletePopup ref is not available!');
+            this.errorNot.current.openNotif('Error: Delete popup is not available. Please refresh the page.');
+            return;
+        }
+        
         let path = this.props.current_folder;
         if (this.props._private) { path = this.props.spaceId + '/' + path }
         this.deletePopup.current.openMenu(path, filename);
@@ -764,8 +1037,8 @@ class FileExplorer extends React.Component {
                         sizeB = Number(sizeB[0]) * (sizeMap[sizeB[1]] || 1);
                         return order * (sizeA - sizeB);
                     } else {
-                        let sizeA = a.props.info?.["total_size"]?.split(" ") ?? _zerobytes;
-                        let sizeB = b.props.info?.["total_size"]?.split(" ") ?? _zerobytes;
+                        let sizeA = a.props.info?.["size"]?.split(" ") ?? _zerobytes;
+                        let sizeB = b.props.info?.["size"]?.split(" ") ?? _zerobytes;
                         sizeA = Number(sizeA[0]) * (sizeMap[sizeA[1]] || 1);
                         sizeB = Number(sizeB[0]) * (sizeMap[sizeB[1]] || 1);
                         return order * (sizeA - sizeB);
@@ -791,60 +1064,96 @@ class FileExplorer extends React.Component {
         }
     }
 
+    handleViewModeChange(newMode) {
+        this.setState({ viewMode: newMode }, () => {
+            this.displayFileSystem();
+        });
+        localStorage.setItem('fileViewMode', newMode);
+    }
+
     displayFileSystem() {
         /**
          * Iterate the contents of the folder and build the components
          */
         if (this.props.ocrMenu || this.props.layoutMenu || this.props.editingMenu) return;
-
+        
         this.rowRefs = [];
         const items = [];
+        const viewMode = this.state.viewMode;
 
         for (let item of this.sortContents(this.getPathContents())) {
             let ref = React.createRef();
             this.rowRefs.push(ref);
 
-            if (typeof item === 'string' || item instanceof String) {
-                items.push(
-                    <DocumentRow
-                        ref={ref}
-                        key={this.props.current_folder + "/" + item}
-                        name={item}
-                        thumbnails={{
-                            small: `${this.props._private ? `${this.props.spaceId}/` : ''}` + `${this.props.current_folder}/${item}/_thumbnails/${item}_128.thumbnail`,
-                            large: `${this.props._private ? `${this.props.spaceId}/` : ''}` + `${this.props.current_folder}/${item}/_thumbnails/${item}_600.thumbnail`,
-                        }}
-                        _private={this.props._private}
-                        info={this.getInfo(item)}
-                        enterDocument={this.enterFolder}
-                        deleteItem={this.deleteItem}
-                        getOriginalFile={this.getOriginalFile}
-                        getDocument={this.getDocument}
-                        getEntities={this.getEntities}
-                        requestEntities={this.requestEntities}
-                        getImages={this.getImages}
-                        editText={this.editText}
-                        performOCR={this.performOCR}
-                        configureOCR={this.configureOCR}
-                        indexFile={this.props._private ? null : this.indexFile}
-                        removeIndexFile={this.props._private ? null : this.removeIndexFile}
-                        createLayout={this.createLayout}
-                    />
-                )
+            const isDocument = typeof item === 'string' || item instanceof String;
+            const itemName = isDocument ? item : Object.keys(item)[0];
+
+            // Common props for both view modes
+            const itemInfo = this.getInfo(itemName);
+            // Include stored status/progress and OCR progress in key to force re-render when they change
+            const ocrProgress = itemInfo?.ocr?.progress || 0;
+            const storedKey = typeof itemInfo?.stored === 'number' ? Math.floor(itemInfo.stored / 5) : itemInfo?.stored || 'unknown';
+            const itemKey = this.props.current_folder + "/" + itemName + "/" + storedKey + "/" + ocrProgress;
+            const commonProps = {
+                ref: ref,
+                key: itemKey,
+                name: itemName,
+                info: itemInfo,
+                _private: this.props._private,
+                deleteItem: this.deleteItem,
+                performOCR: this.performOCR,
+                cancelOCR: this.cancelOCR,
+                configureOCR: this.configureOCR,
+            };
+
+            if (isDocument) {
+                // Construct thumbnail path correctly, avoiding double slashes
+                const pathParts = [];
+                if (this.props._private && this.props.spaceId) {
+                    pathParts.push(this.props.spaceId);
+                }
+                if (this.props.current_folder) {
+                    pathParts.push(this.props.current_folder);
+                }
+                pathParts.push(itemName);
+                const basePath = pathParts.join('/');
+
+                const docProps = {
+                    ...commonProps,
+                    thumbnails: {
+                        small: `${basePath}/_thumbnails/${itemName}_128.thumbnail`,
+                        large: `${basePath}/_thumbnails/${itemName}_600.thumbnail`,
+                    },
+                    enterDocument: this.enterFolder,
+                    getOriginalFile: this.getOriginalFile,
+                    getDocument: this.getDocument,
+                    getDocumentUncompressed: this.getDocumentUncompressed,
+                    getEntities: this.getEntities,
+                    requestEntities: this.requestEntities,
+                    getImages: this.getImages,
+                    editText: this.editText,
+                    indexFile: this.props._private ? null : this.indexFile,
+                    removeIndexFile: this.props._private ? null : this.removeIndexFile,
+                    createLayout: this.createLayout,
+                };
+
+                if (viewMode === 'grid') {
+                    items.push(<DocumentCard {...docProps} />);
+                } else {
+                    items.push(<DocumentRow {...docProps} />);
+                }
             } else {
-                const key = Object.keys(item)[0];
-                items.push(
-                    <FolderRow
-                        ref={ref}
-                        key={this.props.current_folder + "/" + key}
-                        name={key}
-                        info={this.getInfo(key)}
-                        enterFolder={this.enterFolder}
-                        performOCR={this.performOCR}
-                        configureOCR={this.configureOCR}
-                        deleteItem={this.deleteItem}
-                    />
-                )
+                const folderProps = {
+                    ...commonProps,
+                    cancelFolderOCR: this.cancelFolderOCR,
+                    enterFolder: this.enterFolder,
+                };
+
+                if (viewMode === 'grid') {
+                    items.push(<FolderCard {...folderProps} />);
+                } else {
+                    items.push(<FolderRow {...folderProps} />);
+                }
             }
         }
         this.setState({components: items});
@@ -905,7 +1214,7 @@ class FileExplorer extends React.Component {
                                         width: "fit-content",
                                     }}
                                 >
-                                    <span><b>Nome</b></span>
+                                    <span><b>{this.props.t("name")}</b></span>
                                     {this.state.orderBy === "name" ? (
                                         <Box component="span" sx={visuallyHidden}>
                                             {this.state.order === 'desc' ? 'ordem descendente' : 'ordem ascendente'}
@@ -925,7 +1234,7 @@ class FileExplorer extends React.Component {
                                         width: "fit-content",
                                     }}
                                 >
-                                    <span><b>Detalhes</b></span>
+                                    <span><b>{this.props.t("details")}</b></span>
                                     {this.state.orderBy === "details" ? (
                                         <Box component="span" sx={visuallyHidden}>
                                             {this.state.order === 'desc' ? 'ordem descendente' : 'ordem ascendente'}
@@ -944,7 +1253,7 @@ class FileExplorer extends React.Component {
                                         flexWrap: "wrap",
                                     }}
                                 >
-                                    <span><b>Tamanho</b></span>
+                                    <span><b>{this.props.t("size")}</b></span>
                                     {this.state.orderBy === "size" ? (
                                         <Box component="span" sx={visuallyHidden}>
                                             {this.state.order === 'desc' ? 'ordem descendente' : 'ordem ascendente'}
@@ -963,7 +1272,7 @@ class FileExplorer extends React.Component {
                                         flexWrap: "wrap",
                                     }}
                                 >
-                                    <b>Data de criação</b>
+                                    <b>{this.props.t("date of creation")}</b>
                                     {this.state.orderBy === "dateCreated" ? (
                                         <Box component="span" sx={visuallyHidden}>
                                             {this.state.order === 'desc' ? 'ordem descendente' : 'ordem ascendente'}
@@ -973,7 +1282,7 @@ class FileExplorer extends React.Component {
                             </TableCell>
 
                             <TableCell scope="column" className="headerCell explorerCell stateCell" align="left">
-                                <span><b>Estado do Processo</b></span>
+                                <span><b>{this.props.t("process state")}</b></span>
                             </TableCell>
                         </TableRow>
                     </TableHead>
@@ -1123,133 +1432,191 @@ class FileExplorer extends React.Component {
         return (
             <>
                 <FullStorageMenu ref={this.storageMenu}/>
+                <DeletePopup
+                    ref={this.deletePopup}
+                    _private={this.props._private}
+                    submitCallback={this.fetchFiles}
+                    t={this.props.t}
+                />
                 {
                     this.props.ocrMenu
-                    ? <OcrMenu _private={this.props._private}
-                               spaceId={this.props._private ? this.props.spaceId : ""}
-                               current_folder={this.props.current_folder}
-                               filename={this.props.current_file_name}
-                               isFolder={this.props.ocrTargetIsFolder}
-                               isSinglePage={this.props.ocrTargetIsSinglePage}
-                               customConfig={this.props.customConfig}
-                               setCurrentCustomConfig={this.props.setCurrentCustomConfig}
-                               closeOCRMenu={this.closeOCRMenu}
-                               showStorageForm={this.showStorageForm}/>
-                    : this.props.layoutMenu
-                    ? <LayoutMenu _private={this.props._private}
-                                  spaceId={this.props._private ? this.props.spaceId : ""}
-                                  current_folder={this.props.current_folder}
-                                  filename={this.props.current_file_name}
-                                  closeLayoutMenu={this.closeLayoutMenu}/>
-                    : this.props.editingMenu
-                    ? <EditingMenu _private={this.props._private}
+                        ? <OcrMenu _private={this.props._private}
                                    spaceId={this.props._private ? this.props.spaceId : ""}
                                    current_folder={this.props.current_folder}
                                    filename={this.props.current_file_name}
-                                   closeEditingMenu={this.closeEditingMenu}/>
-                    :
-                    <>
-                    <Box className="toolbar">
-                        <Box sx={{display: "flex", flexDirection: "row", justifyContent: "left"}}>
-                            <ReturnButton
-                                disabled={this.props.current_folder === "" && (!this.props._private || this.props.current_file_name == null)}
-                                returnFunction={this.props.returnToParentFolder}
-                            />
+                                   isFolder={this.props.ocrTargetIsFolder}
+                                   isSinglePage={this.props.ocrTargetIsSinglePage}
+                                   customConfig={this.props.customConfig}
+                                   setCurrentCustomConfig={this.props.setCurrentCustomConfig}
+                                   closeOCRMenu={this.closeOCRMenu}
+                                   showStorageForm={this.showStorageForm}/>
+                        : this.props.layoutMenu
+                            ? <LayoutMenu _private={this.props._private}
+                                          spaceId={this.props._private ? this.props.spaceId : ""}
+                                          current_folder={this.props.current_folder}
+                                          filename={this.props.current_file_name}
+                                          configureOCR={this.configureOCR}
+                                          closeLayoutMenu={this.closeLayoutMenu}/>
+                            : this.props.editingMenu
+                                ? <EditingMenu _private={this.props._private}
+                                               spaceId={this.props._private ? this.props.spaceId : ""}
+                                               current_folder={this.props.current_folder}
+                                               filename={this.props.current_file_name}
+                                               closeEditingMenu={this.closeEditingMenu}/>
+                                :
+                                <>
+                                    <Box className="toolbar">
+                                        <Box sx={{display: "flex", flexDirection: "row", justifyContent: "left"}}>
+                                            <ReturnButton
+                                                disabled={this.props.current_folder === "" && (!this.props._private || this.props.current_file_name == null)}
+                                                returnFunction={this.props.returnToParentFolder}
+                                            />
 
-                            <Button
-                                variant="contained"
-                                startIcon={<CreateNewFolderIcon/>}
-                                onClick={() => this.createFolder()}
-                                className="menuButton menuFunctionButton noMarginRight"
-                                sx={{marginLeft: '0.5rem'}}
-                            >
-                                Nova Pasta
-                            </Button>
+                                            <Button
+                                                variant="contained"
+                                                startIcon={<CreateNewFolderIcon/>}
+                                                onClick={() => this.createFolder()}
+                                                className="menuButton menuFunctionButton noMarginRight"
+                                                sx={{marginLeft: '0.5rem'}}
+                                            >
+                                                {this.props.t("new folder")}
+                                            </Button>
 
-                            <Button
-                                disabled={
-                                    /* in private space, root level can have docs */
-                                    this.props.current_folder === "" && !this.props._private
-                                }
-                                variant="contained"
-                                startIcon={<NoteAddIcon/>}
-                                onClick={() => this.createFile()}
-                                className="menuButton menuFunctionButton noMarginRight"
-                            >
-                                Novo Documento
-                            </Button>
-                        </Box>
+                                            <Button
+                                                disabled={
+                                                    /* in private space, root level can have docs */
+                                                    this.props.current_folder === "" && !this.props._private
+                                                }
+                                                variant="contained"
+                                                startIcon={<NoteAddIcon/>}
+                                                onClick={() => this.createFile()}
+                                                className="menuButton menuFunctionButton noMarginRight"
+                                            >
+                                                {this.props.t("new document")}
+                                            </Button>
 
-                        {this.props.spaceId
-                            ? <Button
-                                variant="contained"
-                                startIcon={<LockIcon/>}
-                                onClick={() => this.props.leavePrivateSpace()}
-                                className="menuButton"
-                                color="error"
-                                sx={{
-                                    marginLeft: "1rem",
-                                    marginTop: "auto",
-                                    marginBottom: "auto",
-                                    marginRight: "0.5rem",
-                                }}
-                            >
-                                Sair do Espaço
-                            </Button>
-                            : <Button
-                                variant="contained"
-                                startIcon={<LockIcon/>}
-                                onClick={() => this.props.createPrivateSpace()}
-                                className="menuButton"
-                                sx={{
-                                    marginLeft: "1rem",
-                                    marginTop: "auto",
-                                    marginBottom: "auto"
-                                }}
-                            >
-                                Espaço Privado
-                            </Button>
-                        }
-                    </Box>
+                                            
+                                        </Box>
 
-                    <Box
-                        className="menuContent"
-                    >
-                        <Notification message={""} severity={"success"} ref={this.successNot}/>
-                        <Notification message={""} severity={"error"} ref={this.errorNot}/>
+                                        <Box sx={{display: "flex", flexDirection: "row", gap: "0.5rem", marginLeft: "auto"}}>
+                                            <Button
+                                                component={Link}
+                                                to="/immediate-ocr"
+                                                variant="contained"
+                                                startIcon={<FlashOnIcon/>}
+                                                className="menuButton"
+                                            >
+                                                {this.props.t("immediate ocr")}
+                                            </Button>
 
-                        <FolderMenu
-                            ref={this.folderMenu}
-                            _private={this.props._private}
-                            submitCallback={this.fetchFiles}
-                        />
-                        <OcrPopup
-                            ref={this.ocrPopup}
-                            _private={this.props._private}
-                            submitCallback={this.fetchInfo}
-                            showStorageForm={this.showStorageForm}
-                        />
-                        <DeletePopup
-                            ref={this.deletePopup}
-                            _private={this.props._private}
-                            submitCallback={this.fetchFiles}
-                        />
-                        {
-                            this.props._private && this.state.fetched
-                            ? <PrivateSpaceMenu
-                                    ref={this.privateSpaceMenu}
-                                    maxAge={this.state.maxAge}
-                                    rowRefsLength={this.rowRefs.length}
-                                    createFile={this.createFile}
-                            />
-                            : null
-                        }
+                                            {/* 
+                                            <Button
+                                                variant="contained"
+                                                startIcon={<SyncIcon/>}
+                                                onClick={() => this.openSyncMenu()}
+                                                className="menuButton"
+                                            >
+                                                {this.props.t("sync")}
+                                            </Button> 
+                                            */}
 
-                        {
-                            this.generateTable()
-                        }
-                    </Box>
-                    </>
+                                            {this.props.spaceId
+                                                ? <Button
+                                                    variant="contained"
+                                                    startIcon={<LockIcon/>}
+                                                    onClick={() => this.props.leavePrivateSpace()}
+                                                    className="menuButton"
+                                                    color="error"
+                                                >
+                                                    {this.props.t("leave space")}
+                                                </Button>
+                                                : <Button
+                                                    variant="contained"
+                                                    startIcon={<LockIcon/>}
+                                                    onClick={() => this.props.createPrivateSpace()}
+                                                    className="menuButton"
+                                                >
+                                                    {this.props.t("private space")}
+                                                </Button>
+                                            }
+                                        </Box>
+                                    </Box>
+
+                                    <Box
+                                        className="menuContent"
+                                    >
+                                        <Notification message={""} severity={"success"} ref={this.successNot}/>
+                                        <Notification message={""} severity={"error"} ref={this.errorNot}/>
+
+                                        <FolderMenu
+                                            ref={this.folderMenu}
+                                            _private={this.props._private}
+                                            submitCallback={this.fetchFiles}
+                                        />
+                                        <SyncMenu
+                                            ref={this.syncMenu}
+                                            _private={this.props._private}
+                                            submitCallback={this.fetchFiles}
+                                        />
+                                        <OcrPopup
+                                            ref={this.ocrPopup}
+                                            _private={this.props._private}
+                                            submitCallback={this.fetchInfo}
+                                            showStorageForm={this.showStorageForm}
+                                        />
+                                        {
+                                            this.props._private && this.state.fetched
+                                                ? <PrivateSpaceMenu
+                                                    ref={this.privateSpaceMenu}
+                                                    maxAge={this.state.maxAge}
+                                                    rowRefsLength={this.rowRefs.length}
+                                                    createFile={this.createFile}
+                                                />
+                                                : null
+                                        }
+
+                                        {/* View Mode Toggle */}
+                                        <Box
+                                            sx={{
+                                                display: 'flex',
+                                                justifyContent: 'flex-end',
+                                                mb: 'var(--spacing-md)',
+                                                px: 'var(--spacing-md)',
+                                            }}
+                                        >
+                                            <Box className="view-toggle-container">
+                                                <Tooltip title={this.props.t("grid view")}>
+                                                    <IconButton
+                                                        size="small"
+                                                        onClick={() => this.state.viewMode !== 'grid' && this.handleViewModeChange('grid')}
+                                                        className={`view-toggle-button ${this.state.viewMode === 'grid' ? 'active' : ''}`}
+                                                    >
+                                                        <GridViewIcon fontSize="small" />
+                                                    </IconButton>
+                                                </Tooltip>
+                                                <Tooltip title={this.props.t("list view")}>
+                                                    <IconButton
+                                                        size="small"
+                                                        onClick={() => this.state.viewMode !== 'list' && this.handleViewModeChange('list')}
+                                                        className={`view-toggle-button ${this.state.viewMode === 'list' ? 'active' : ''}`}
+                                                    >
+                                                        <ViewListIcon fontSize="small" />
+                                                    </IconButton>
+                                                </Tooltip>
+                                            </Box>
+                                        </Box>
+
+                                        {
+                                            this.state.viewMode === 'grid' 
+                                                ? <FileGridView 
+                                                    items={this.state.components}
+                                                    showViewToggle={false}
+                                                    onViewModeChange={this.handleViewModeChange}
+                                                  />
+                                                : this.generateTable()
+                                        }
+                                    </Box>
+                                </>
                 }
             </>
         );
@@ -1281,4 +1648,4 @@ FileExplorer.defaultProps = {
     exitMenus: null
 }
 
-export default FileExplorer;
+export default withTranslation()(FileExplorer);

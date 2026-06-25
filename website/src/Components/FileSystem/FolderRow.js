@@ -1,13 +1,18 @@
 import React from 'react';
 import Box from '@mui/material/Box';
 
+import {withTranslation} from "react-i18next";
+
 import TableCell from '@mui/material/TableCell';
 import TableRow from '@mui/material/TableRow';
+import CircularProgress from '@mui/material/CircularProgress';
 
 import FolderOpenRoundedIcon from '@mui/icons-material/FolderOpenRounded';
 import DeleteForeverIcon from '@mui/icons-material/DeleteForever';
 import SettingsIcon from '@mui/icons-material/Settings';
 import SettingsSuggestIcon from '@mui/icons-material/SettingsSuggest';
+import TuneIcon from '@mui/icons-material/Tune';
+import CancelIcon from '@mui/icons-material/Cancel';
 
 import Menu from "@mui/material/Menu";
 import MenuItem from "@mui/material/MenuItem";
@@ -28,6 +33,13 @@ class FolderRow extends React.Component {
 
     updateInfo(info) {
         this.setState({info: info});
+    }
+
+    componentDidUpdate(prevProps) {
+        // Update state when props.info changes (e.g., after initial fetch)
+        if (prevProps.info !== this.props.info && this.props.info !== null) {
+            this.setState({ info: this.props.info });
+        }
     }
 
     handleOptionsClick(event) {
@@ -93,12 +105,28 @@ class FolderRow extends React.Component {
         this.props.configureOCR(this.props.name, true, false, customConfig);
     }
 
+    cancelFolderOCR(e) {
+        e.stopPropagation();
+        this.props.cancelFolderOCR(this.props.name);
+    }
+
     delete(e) {
         e.stopPropagation();
         this.props.deleteItem(this.props.name);
     }
 
     render() {
+        // Show loading state while info is being fetched
+        if (!this.state.info) {
+            return (
+                <TableRow className="explorerRow">
+                    <TableCell colSpan={6} align="center">
+                        <CircularProgress size={24} />
+                    </TableCell>
+                </TableRow>
+            );
+        }
+
         const contents = this.state.info?.["contents"];
         const nDocs = Number(contents?.["documents"]);
         const nSubfolders = Number(contents?.["subfolders"]);
@@ -118,7 +146,7 @@ class FolderRow extends React.Component {
             >
                 <Tooltip
                     placement="right"
-                    title="A pasta não contém documentos"
+                    title={this.props.t("folder without files")}
                     disableFocusListener={!isNaN(nDocs) && nDocs !== 0}
                     disableHoverListener={!isNaN(nDocs) && nDocs !== 0}
                     disableTouchListener={!isNaN(nDocs) && nDocs !== 0}
@@ -130,7 +158,7 @@ class FolderRow extends React.Component {
                         <IconButton className="actionButton">
                             <OcrIcon />
                         </IconButton>
-                        &nbsp;Fazer OCR
+                        &nbsp;{this.props.t("run ocr")}
                     </MenuItem>
                 </span></Tooltip>
 
@@ -146,8 +174,19 @@ class FolderRow extends React.Component {
                     >
                         {usingCustomConfig ? <SettingsSuggestIcon /> : <SettingsIcon />}
                     </IconButton>
-                    &nbsp;{usingCustomConfig ? "Editar Configuração" : "Configurar OCR"}
+                    &nbsp;{usingCustomConfig ? this.props.t("alter existing config") : this.props.t("config ocr")}
                 </MenuItem>
+
+                {this.state.info?.["queue_status"]?.state === "active" && (
+                    <MenuItem
+                        onClick={(e) => this.cancelFolderOCR(e)}
+                    >
+                        <IconButton className="negActionButton">
+                            <CancelIcon />
+                        </IconButton>
+                        &nbsp;{this.props.t("cancel ocr")}
+                    </MenuItem>
+                )}
 
                 <MenuItem
                     onClick={(e) => this.delete(e)}
@@ -155,7 +194,7 @@ class FolderRow extends React.Component {
                     <IconButton className="negActionButton">
                         <DeleteForeverIcon />
                     </IconButton>
-                    &nbsp;Apagar
+                    &nbsp;{this.props.t("delete")}
                 </MenuItem>
             </Menu>
 
@@ -165,7 +204,7 @@ class FolderRow extends React.Component {
             >
                 <TableCell className="explorerCell optionsCell">
                     <IconButton
-                        aria-label={"Opções para " + this.props.name}
+                        aria-label={this.props.t("details") + " " + this.props.name}
                         onClick={(e) => this.handleOptionsClick(e)}
                     >
                         <MoreVertIcon />
@@ -187,14 +226,25 @@ class FolderRow extends React.Component {
                     }}>
                         <FolderOpenRoundedIcon color="success" sx={{ p: 0, fontSize: 30, mr: '0.5rem' }} />
                         <span>{this.props.name}</span>
+                        {usingCustomConfig && (
+                            <SettingsSuggestIcon 
+                                sx={{ 
+                                    fontSize: '1rem', 
+                                    ml: '0.5rem', 
+                                    color: 'var(--accent-primary)',
+                                    flexShrink: 0 
+                                }} 
+                                titleAccess={this.props.t("custom config")}
+                            />
+                        )}
                     </Box>
                 </TableCell>
 
                 <TableCell className="explorerCell detailsCell" align='left'>
                     <span>
-                        {nDocs} documento(s)
+                        {nDocs} {this.props.t("document")}(s)
                         {'\n'}
-                        {nSubfolders} sub-pasta(s)
+                        {nSubfolders} {this.props.t("sub-folder")}(s)
                     </span>
                 </TableCell>
 
@@ -210,9 +260,68 @@ class FolderRow extends React.Component {
                     </span>
                 </TableCell>
 
-                <TableCell className="explorerCell stateCell" align='center'>
-                    —
-                </TableCell>
+                {(() => {
+                    const queueStatus = this.state.info?.["queue_status"];
+                    
+                    if (!queueStatus) {
+                        return (
+                            <TableCell className="explorerCell stateCell" align='left'>
+                                <Box className="stateBox">
+                                    <span>—</span>
+                                </Box>
+                            </TableCell>
+                        );
+                    }
+                    
+                    if (queueStatus.state === "active") {
+                        const duration = queueStatus.duration_seconds || 0;
+                        const minutes = Math.floor(duration / 60);
+                        const seconds = duration % 60;
+                        return (
+                            <TableCell className="explorerCell stateCell infoCell" align='left'>
+                                <Box className="stateBox">
+                                    <CircularProgress size={16} thickness={4} sx={{ml: '1rem', mr: '1rem', flexShrink: "0"}} />
+                                    <span>
+                                        {this.props.t("queue.processing")}
+                                    </span>
+                                </Box>
+                            </TableCell>
+                        );
+                    }
+                    
+                    if (queueStatus.state === "queued") {
+                        const position = queueStatus.position || 0;
+                        return (
+                            <TableCell className="explorerCell stateCell warningCell" align='left'>
+                                <Box className="stateBox">
+                                    <span>
+                                        {this.props.t("queue.pending")} (#{position})
+                                    </span>
+                                </Box>
+                            </TableCell>
+                        );
+                    }
+                    
+                    if (queueStatus.state === "finished") {
+                        return (
+                            <TableCell className="explorerCell stateCell successCell" align='left'>
+                                <Box className="stateBox">
+                                    <span style={{ marginLeft: '0.5rem' }}>
+                                        ✓ {this.props.t("queue.finished")}
+                                    </span>
+                                </Box>
+                            </TableCell>
+                        );
+                    }
+                    
+                    return (
+                        <TableCell className="explorerCell stateCell" align='left'>
+                            <Box className="stateBox">
+                                <span>—</span>
+                            </Box>
+                        </TableCell>
+                    );
+                })()}
             </TableRow>
         </>)
     }
@@ -225,7 +334,8 @@ FolderRow.defaultProps = {
     enterFolder: null,
     performOCR: null,
     configureOCR: null,
+    cancelFolderOCR: null,
     deleteItem: null
 }
 
-export default FolderRow;
+export default withTranslation()(FolderRow);

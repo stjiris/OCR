@@ -7,7 +7,10 @@ import MenuItem from '@mui/material/MenuItem';
 import TableCell from '@mui/material/TableCell';
 import TableRow from '@mui/material/TableRow';
 
+import {withTranslation} from "react-i18next";
+
 import DoneIcon from '@mui/icons-material/Done';
+import CancelIcon from '@mui/icons-material/Cancel';
 import DeleteForeverIcon from '@mui/icons-material/DeleteForever';
 import BorderAllIcon from '@mui/icons-material/BorderAll';
 import BorderClearIcon from '@mui/icons-material/BorderClear';
@@ -17,6 +20,7 @@ import ExpandLessIcon from '@mui/icons-material/ExpandLess';
 import MoreVertIcon from '@mui/icons-material/MoreVert';
 import SettingsIcon from '@mui/icons-material/Settings';
 import SettingsSuggestIcon from '@mui/icons-material/SettingsSuggest';
+import TuneIcon from '@mui/icons-material/Tune';
 
 import FileIcon from 'Components/CustomIcons/FileIcon';
 import OcrIcon from 'Components/CustomIcons/OcrIcon';
@@ -47,11 +51,20 @@ class DocumentRow extends React.Component {
         this.getDelimiterTxt = this.getDelimiterTxt.bind(this);
         this.getCSV = this.getCSV.bind(this);
         this.getPdfIndexed = this.getPdfIndexed.bind(this);
+        this.getPdfIndexedUncompressed = this.getPdfIndexedUncompressed.bind(this);
         this.getPdfSimple = this.getPdfSimple.bind(this);
+        this.getPdfSimpleUncompressed = this.getPdfSimpleUncompressed.bind(this);
         this.getEntities = this.getEntities.bind(this);
         this.getAlto = this.getAlto.bind(this);
         this.getHocr = this.getHocr.bind(this);
         this.getImages = this.getImages.bind(this);
+    }
+
+    componentDidUpdate(prevProps) {
+        // Update local state when info prop changes (e.g., after saving config)
+        if (prevProps.info !== this.props.info) {
+            this.updateInfo(this.props.info);
+        }
     }
 
     updateInfo(info) {
@@ -153,10 +166,24 @@ class DocumentRow extends React.Component {
     }
 
     /**
+     * Export the uncompressed .pdf indexed file
+     */
+    getPdfIndexedUncompressed(file) {
+        this.props.getDocumentUncompressed("pdf_indexed_uncompressed", file, "pdf", "_texto_indice_uncompressed");
+    }
+
+    /**
      * Export the .pdf file
      */
     getPdfSimple(file) {
         this.props.getDocument("pdf", file, "pdf", "_texto");
+    }
+
+    /**
+     * Export the uncompressed .pdf file
+     */
+    getPdfSimpleUncompressed(file) {
+        this.props.getDocumentUncompressed("pdf_uncompressed", file, "pdf", "_texto_uncompressed");
     }
 
     /**
@@ -203,6 +230,11 @@ class DocumentRow extends React.Component {
         this.props.performOCR(this.props.name, false, this.state.info?.["ocr"] !== undefined, customConfig);
     }
 
+    cancelOCR(e) {
+        e.stopPropagation();
+        this.props.cancelOCR(this.props.name);
+    }
+
     configureOCR(e, usingCustomConfig) {
         e.stopPropagation();
         const customConfig = usingCustomConfig ? this.state.info?.["config"] : null;
@@ -226,10 +258,22 @@ class DocumentRow extends React.Component {
 
     render() {
         const info = this.state.info;
-        const usingCustomConfig = info?.["config"] && info["config"] !== "default";
-        const hasLayoutBoxes = info?.["has_layout"];
-        const status = info?.["status"];
-        const buttonsDisabled = status.stage !== "waiting" && status.stage !== "post-ocr";
+        
+        // Return loading state if info is not available yet
+        if (!info) {
+            return (
+                <TableRow className="explorerRow">
+                    <TableCell className="explorerCell" colSpan={6} align="center">
+                        <CircularProgress size="1rem" />
+                    </TableCell>
+                </TableRow>
+            );
+        }
+        
+        const usingCustomConfig = info["config"] && info["config"] !== "default";
+        const hasLayoutBoxes = info["has_layout"];
+        const status = info["status"];
+        const buttonsDisabled = !status || (status?.stage !== "waiting" && status?.stage !== "post-ocr" && status?.stage !== "cancelled");
         const uploadIsStuck = info["upload_stuck"] === true;
         return (
             <>
@@ -251,17 +295,28 @@ class DocumentRow extends React.Component {
 
                 <Box sx={{display: "flex", flexDirection: "column"}}>
                     <MenuItem
-                        disabled={buttonsDisabled && (status.stage !== "error" || uploadIsStuck)}
+                        disabled={buttonsDisabled && (status?.stage !== "error" || uploadIsStuck)}
                         onClick={(e) => this.performOCR(e, usingCustomConfig)}
                     >
                         <IconButton className="actionButton">
                             <OcrIcon />
                         </IconButton>
-                        &nbsp;Fazer OCR
+                        &nbsp;{this.props.t(info?.["ocr"] ? "repeat ocr" : "run ocr")}
                     </MenuItem>
 
+                    {(status?.stage === "ocr" || status?.stage === "exporting" || status?.stage === "compressing") && (
+                        <MenuItem
+                            onClick={(e) => this.cancelOCR(e)}
+                        >
+                            <IconButton className="negActionButton">
+                                <CancelIcon />
+                            </IconButton>
+                            &nbsp;{this.props.t("cancel ocr")}
+                        </MenuItem>
+                    )}
+
                     <MenuItem
-                        disabled={buttonsDisabled && (status.stage !== "error" || uploadIsStuck)}
+                        disabled={buttonsDisabled && (status?.stage !== "error" || uploadIsStuck)}
                         onClick={(e) => this.configureOCR(e, usingCustomConfig)}
                     >
                         <IconButton
@@ -273,11 +328,11 @@ class DocumentRow extends React.Component {
                             >
                             {usingCustomConfig ? <SettingsSuggestIcon /> : <SettingsIcon />}
                         </IconButton>
-                        &nbsp;{usingCustomConfig ? "Editar Configuração" : "Configurar OCR"}
+                        &nbsp;{usingCustomConfig ? this.props.t("alter existing config") : this.props.t("config ocr")}
                     </MenuItem>
 
                     <MenuItem
-                        disabled={buttonsDisabled && (status.stage !== "error" || uploadIsStuck)}
+                        disabled={buttonsDisabled && (status?.stage !== "error" || uploadIsStuck)}
                         onClick={(e) => this.createLayout(e)}
                     >
                         <IconButton
@@ -289,17 +344,17 @@ class DocumentRow extends React.Component {
                             >
                             {hasLayoutBoxes ? <BorderAllIcon /> : <BorderClearIcon />}
                         </IconButton>
-                        &nbsp;{hasLayoutBoxes ? "Alterar Segmentação" : "Definir Segmentação"}
+                        &nbsp;{hasLayoutBoxes ? this.props.t("edit results") : this.props.t("layout create")}
                     </MenuItem>
 
                     <MenuItem
-                        disabled={status.stage !== "post-ocr"}
+                        disabled={status?.stage !== "post-ocr"}
                         onClick={(e) => this.editFile(e)}
                     >
                         <IconButton className="actionButton">
                             <EditNoteIcon />
                         </IconButton>
-                        &nbsp;Editar Resultados
+                        &nbsp;{this.props.t("edit text")}
                     </MenuItem>
 
                     {
@@ -307,34 +362,34 @@ class DocumentRow extends React.Component {
                             ? null
                             : (info?.["indexed"]
                                 ? <MenuItem
-                                    disabled={status.stage !== "post-ocr"}
+                                    disabled={status?.stage !== "post-ocr"}
                                     onClick={(e) => this.removeIndex(e)}
                                 >
                                     <IconButton className="negActionButton">
                                         <IconDatabaseOff />
                                     </IconButton>
-                                    &nbsp;Desindexar
+                                    &nbsp;{this.props.t("deindex")}
                                 </MenuItem>
 
                                 : <MenuItem
-                                    disabled={status.stage !== "post-ocr"}
+                                    disabled={status?.stage !== "post-ocr"}
                                     onClick={(e) => this.indexFile(e)}
                                 >
                                     <IconButton className="actionButton">
                                         <IconDatabaseImport />
                                     </IconButton>
-                                    &nbsp;Indexar
+                                    &nbsp;{this.props.t("index")}
                                 </MenuItem>)
                     }
 
                     <MenuItem
-                        disabled={buttonsDisabled && status.stage !== "error"}
+                        disabled={buttonsDisabled && status?.stage !== "error"}
                         onClick={(e) => this.delete(e)}
                     >
                         <IconButton className="negActionButton">
                             <DeleteForeverIcon />
                         </IconButton>
-                        &nbsp;Apagar
+                        &nbsp;{this.props.t("delete")}
                     </MenuItem>
                     </Box>
 
@@ -350,11 +405,11 @@ class DocumentRow extends React.Component {
                 <TableRow
                     className={"explorerRow" + (this.state.contextMenu ? " targeted" : "")}
                     onContextMenu={(e) => this.handleContextMenu(e)}
-                    sx={{ cursor: loadingStages.has(status.stage) ? "progress" : "context-menu" }}
+                    sx={{ cursor: loadingStages.has(status?.stage) ? "progress" : "context-menu" }}
                 >
                     <TableCell className="explorerCell optionsCell">
                         <IconButton
-                            aria-label={"Opções para " + this.props.name}
+                            aria-label={this.props.t("details") + " " + this.props.name}
                             onClick={(e) => this.handleOptionsClick(e)}
                         >
                             <MoreVertIcon />
@@ -364,9 +419,9 @@ class DocumentRow extends React.Component {
                     <TableCell
                         className="explorerCell thumbnailCell"
                         align="left"
-                        sx={{ cursor: loadingStages.has(status.stage) ? "progress" : "pointer" }}
+                        sx={{ cursor: loadingStages.has(status?.stage) ? "progress" : "pointer" }}
                     >
-                        {loadingStages.has(status.stage)
+                        {loadingStages.has(status?.stage)
                             ? <CircularProgress sx={{ml: '1rem', mr: '1rem', flexShrink: "0"}} size='1rem'/>
                             : <img
                                 src={`${BASE_URL}/${this.props._private ? 'private' : 'images'}/${this.props.thumbnails.small}`}
@@ -381,10 +436,10 @@ class DocumentRow extends React.Component {
                         className="explorerCell nameCell"
                         align="left"
                         onClick={() => {
-                            if (!loadingStages.has(status.stage))
+                            if (!loadingStages.has(status?.stage))
                                 this.setState({expanded: !this.state.expanded})
                         }}
-                        sx={{ cursor: loadingStages.has(status.stage) ? "progress" : "pointer" }}
+                        sx={{ cursor: loadingStages.has(status?.stage) ? "progress" : "pointer" }}
                     >
                         <Box sx={{
                             display: 'flex',
@@ -394,25 +449,37 @@ class DocumentRow extends React.Component {
                             <IconButton
                                 aria-label="expandir"
                                 size="small"
-                                loading={loadingStages.has(status.stage)}
+                                loading={loadingStages.has(status?.stage)}
                                 disableRipple
                             >
                                 {this.state.expanded ? <ExpandLessIcon /> : <ExpandMoreIcon />}
                             </IconButton>
                             <span>{this.props.name}</span>
+                            {usingCustomConfig && (
+                                <SettingsSuggestIcon 
+                                    sx={{ 
+                                        fontSize: '1rem', 
+                                        ml: '0.5rem', 
+                                        color: 'var(--accent-primary)',
+                                        flexShrink: 0 
+                                    }} 
+                                    titleAccess={this.props.t("custom config")}
+                                />
+                            )}
                         </Box>
                     </TableCell>
 
-                    <TableCell className="explorerCell detailsCell" align='left'>
+                    <TableCell className="explorerCell detailsCell" align='left'
+                        onClick={(e) => this.createLayout(e)}>
                         <span>
-                            {info["pages"] ? (info["pages"] + " página(s)") : null}
-                            {info["words"] ? ("\n" + info["words"] + " palavras") : null}
+                            {info["pages"] ? (info["pages"] + " " + this.props.t("page") + "(s)") : null}
+                            {info["words"] ? ("\n" + info["words"] + " " + this.props.t("words")) : null}
                         </span>
                     </TableCell>
 
                     <TableCell className="explorerCell sizeCell" align='right'>
                         <span style={{fontSize: "0.92rem"}}>
-                            {info["total_size"]}
+                            {info["size"]}
                         </span>
                     </TableCell>
 
@@ -428,76 +495,139 @@ class DocumentRow extends React.Component {
                     ? uploadIsStuck
                         ? <TableCell className="explorerCell stateCell errorCell" align='left'>
                             <Box className="stateBox">
-                                <span>Erro ao carregar documento</span>
+                                <span>{this.props.t("upload error")}</span>
                             </Box>
                         </TableCell>
 
-                        : status.stage === "uploading"
+                        : status?.stage === "uploading"
                             ? <TableCell className="explorerCell stateCell infoCell" align='left'>
                                 <Box className="stateBox">
-                                    <CircularProgress sx={{ml: '1rem', mr: '1rem', flexShrink: "0"}} size='1rem'/>
-                                    <span>{status.message}</span>
+                                    <CircularProgress 
+                                        sx={{ml: '1rem', mr: '1rem', flexShrink: "0"}} 
+                                        size='1rem'
+                                        variant={typeof info["stored"] === "number" ? "determinate" : "indeterminate"}
+                                        value={typeof info["stored"] === "number" ? info["stored"] : 0}
+                                    />
+                                    <span>
+                                        {this.props.t("uploading stage")}
+                                        {typeof info["stored"] === "number" && ` (${Math.round(info["stored"])}%)`}
+                                    </span>
                                 </Box>
                             </TableCell>
 
-                        : status.stage === "preparing"
+                        : status?.stage === "preparing"
                             ? <TableCell className="explorerCell stateCell infoCell" align='left'>
                                 <Box className="stateBox">
-                                    <CircularProgress sx={{ml: '1rem', mr: '1rem', flexShrink: "0"}} size='1rem'/>
-                                    <span>{status.message}</span>
+                                    <CircularProgress 
+                                        sx={{ml: '1rem', mr: '1rem', flexShrink: "0"}} 
+                                        size='1rem'
+                                        variant={typeof info["stored"] === "number" ? "determinate" : "indeterminate"}
+                                        value={typeof info["stored"] === "number" ? info["stored"] : 0}
+                                    />
+                                    <span>
+                                        {this.props.t("preparing stage")}
+                                        {typeof info["stored"] === "number" && ` (${Math.round(info["stored"])}%)`}
+                                    </span>
                                 </Box>
                             </TableCell>
                         : null
 
-                    : status.stage === "error"
+                    : status?.stage === "error"
                         ? <TableCell className="explorerCell stateCell errorCell" align='left'>
                             <Box className="stateBox">
-                                <span>{status.message}</span>
+                                <span>
+                                    {status.message 
+                                        ? (status.message_page 
+                                            ? this.props.t(status.message, { page: status.message_page })
+                                            : status.message_details
+                                                ? `${this.props.t(status.message)}: ${status.message_details}`
+                                                : this.props.t(status.message)
+                                        )
+                                        : this.props.t("upload error")
+                                    }
+                                </span>
                             </Box>
                         </TableCell>
 
-                    : status.stage === "waiting"
+                    : status?.stage === "waiting"
                     ? <TableCell className="explorerCell stateCell waitingCell" align='left'>
                         <Box className="stateBox">
                         </Box>
                     </TableCell>
 
-                    : status.stage === "ocr"
+                    : status?.stage === "cancelled"
+                    ? <TableCell className="explorerCell stateCell warningCell" align='left'>
+                        <Box className="stateBox">
+                            <span>{this.props.t("ocr cancelled")}</span>
+                        </Box>
+                    </TableCell>
+
+                    : status?.stage === "ocr"
                     ? <TableCell className="explorerCell stateCell infoCell" align='left'>
                         <Box className="stateBox">
                             <CircularProgress sx={{ml: '1rem', mr: '1rem', flexShrink: "0"}} size='1rem' />
-                            <span>OCR</span>
-                            &nbsp;
-                            <span>{info["ocr"]["progress"]}/{info["pages"]}</span>
-                            &nbsp;
-                            &nbsp;
                             <span>
-                            { /* message is expected to be time estimate */
-                                status.message
+                            { /* message with current/total for page progress */
+                                status.message && status.message_current && status.message_total
+                                    ? this.props.t(status.message, { current: status.message_current, total: status.message_total })
+                                    : status.message
                             }
                             </span>
                         </Box>
                     </TableCell>
 
-                    : status.stage === "exporting"
+                    : status?.stage === "exporting"
                     ? <TableCell className="explorerCell stateCell infoCell" align='left'>
                         <Box className="stateBox">
                             <CircularProgress sx={{ml: '1rem', mr: '1rem', flexShrink: "0"}} size='1rem' />
-                            <span>{status.message}</span>
+                            <span>
+                                {status.message && status.message_current && status.message_total
+                                    ? this.props.t(status.message, { current: status.message_current, total: status.message_total })
+                                    : status.message 
+                                        ? this.props.t(status.message)
+                                        : ""
+                                }
+                            </span>
+                        </Box>
+                    </TableCell>
+
+                    : status?.stage === "compressing"
+                    ? <TableCell className="explorerCell stateCell infoCell" align='left'>
+                        <Box className="stateBox">
+                            <CircularProgress 
+                                sx={{ml: '1rem', mr: '1rem', flexShrink: "0"}} 
+                                size='1rem'
+                            />
+                            <span>
+                                {status.current && status.total
+                                    ? this.props.t("compressing file page", { current: status.current, total: status.total })
+                                    : status.message
+                                        ? this.props.t(status.message)
+                                        : this.props.t("compressing")
+                                }
+                            </span>
                         </Box>
                     </TableCell>
 
                     : info["edited_results"]  // expected stage when this is true is "post-ocr" so much be checked before
                         ? <TableCell className="explorerCell stateCell infoCell" align='left'>
                             <Box className="stateBox">
-                                Resultados editados, ficheiros por recriar
+                                {this.props.t("edited results files to recreate")}
                             </Box>
                         </TableCell>
 
-                    : status.stage === "post-ocr"
+                    : status?.stage === "post-ocr"
                     ? <TableCell className="explorerCell stateCell successCell" align='left'>
                         <Box className="stateBox">
-                            <DoneIcon color="primary" />
+                            <span style={{ marginLeft: '0.5rem' }}>✓ {this.props.t("queue.finished")}</span>
+                        </Box>
+                    </TableCell>
+
+                    : status?.stage === "cancelled"
+                    ? <TableCell className="explorerCell stateCell errorCell" align='left'>
+                        <Box className="stateBox">
+                            <CancelIcon sx={{ color: 'warning.main' }} />
+                            <span style={{ marginLeft: '0.5rem' }}>{this.props.t("ocr cancelled")}</span>
                         </Box>
                     </TableCell>
 
@@ -519,31 +649,67 @@ class DocumentRow extends React.Component {
                     ? <StaticFileRow
                         key="pdf_indexed"
                         expanded={this.state.expanded}
-                        name={"PDF com texto e índice de palavras"}
+                        name={this.props.t("pdf with index")}
                         filename={this.props.name}
                         type="pdf_indexed"
-                        info={info["pdf_indexed"]}
+                        info={{
+                            ...info["pdf_indexed"],
+                            size: info["pdf_indexed"]["compressed_size"] || info["pdf_indexed"]["size"]
+                        }}
                         fileIcon={<PdfIcon />}
                         downloadFile={this.getPdfIndexed}
+                    /> : null
+                }
+                {info["pdf_indexed"]?.complete && info["pdf_indexed"]["uncompressed_size"]
+                    ? <StaticFileRow
+                        key="pdf_indexed_uncompressed"
+                        expanded={this.state.expanded}
+                        name={this.props.t("pdf with index uncompressed")}
+                        filename={this.props.name}
+                        type="pdf_indexed_uncompressed"
+                        info={{
+                            ...info["pdf_indexed"],
+                            size: info["pdf_indexed"]["uncompressed_size"]
+                        }}
+                        fileIcon={<PdfIcon />}
+                        downloadFile={this.getPdfIndexedUncompressed}
                     /> : null
                 }
                 {info["pdf"]?.complete
                     ? <StaticFileRow
                         key="pdf"
                         expanded={this.state.expanded}
-                        name={"PDF com texto"}
+                        name={this.props.t("pdf with text")}
                         filename={this.props.name}
                         type="pdf"
-                        info={info["pdf"]}
+                        info={{
+                            ...info["pdf"],
+                            size: info["pdf"]["compressed_size"] || info["pdf"]["size"]
+                        }}
                         fileIcon={<PdfIcon />}
                         downloadFile={this.getPdfSimple}
+                    /> : null
+                }
+                {info["pdf"]?.complete && info["pdf"]["uncompressed_size"]
+                    ? <StaticFileRow
+                        key="pdf_uncompressed"
+                        expanded={this.state.expanded}
+                        name={this.props.t("pdf with text uncompressed")}
+                        filename={this.props.name}
+                        type="pdf_uncompressed"
+                        info={{
+                            ...info["pdf"],
+                            size: info["pdf"]["uncompressed_size"]
+                        }}
+                        fileIcon={<PdfIcon />}
+                        downloadFile={this.getPdfSimpleUncompressed}
                     /> : null
                 }
                 {info["txt"]?.complete
                     ? <StaticFileRow
                         key="txt"
                         expanded={this.state.expanded}
-                        name={"Texto"}
+                        name={this.props.t("plain text file")}
                         filename={this.props.name}
                         type="txt"
                         info={info["txt"]}
@@ -555,7 +721,7 @@ class DocumentRow extends React.Component {
                     ? <StaticFileRow
                         key="txt_delimited"
                         expanded={this.state.expanded}
-                        name={"Texto com separadores de páginas"}
+                        name={this.props.t("text with page separators")}
                         filename={this.props.name}
                         type="txt_delimited"
                         info={info["txt_delimited"]}
@@ -567,7 +733,7 @@ class DocumentRow extends React.Component {
                     ? <StaticFileRow
                         key="csv"
                         expanded={this.state.expanded}
-                        name={"Índice de palavras em formato CSV"}
+                        name={this.props.t("word index csv")}
                         filename={this.props.name}
                         type="csv"
                         info={info["csv"]}
@@ -579,7 +745,7 @@ class DocumentRow extends React.Component {
                     ? <StaticFileRow
                         key="ner"
                         expanded={this.state.expanded}
-                        name={"Entidades"}
+                        name={this.props.t("entities")}
                         filename={this.props.name}
                         type="ner"
                         info={info["ner"]}
@@ -591,7 +757,7 @@ class DocumentRow extends React.Component {
                     ? <StaticFileRow
                         key="hocr"
                         expanded={this.state.expanded}
-                        name={"hOCR"}
+                        name={this.props.t("hocr")}
                         filename={this.props.name}
                         type="hocr"
                         info={info["hocr"]}
@@ -603,7 +769,7 @@ class DocumentRow extends React.Component {
                     ? <StaticFileRow
                         key="xml"
                         expanded={this.state.expanded}
-                        name={"ALTO"}
+                        name={this.props.t("alto")}
                         filename={this.props.name}
                         type="xml"
                         info={info["xml"]}
@@ -615,7 +781,7 @@ class DocumentRow extends React.Component {
                     ? <StaticFileRow
                         key="zip"
                         expanded={this.state.expanded}
-                        name={"Imagens extraídas"}
+                        name={this.props.t("extracted images")}
                         filename={this.props.name}
                         type="zip"
                         info={info["zip"]}
@@ -643,10 +809,11 @@ DocumentRow.defaultProps = {
     deleteItem: null,
     editText: null,
     performOCR: null,
+    cancelOCR: null,
     configureOCR: null,
     indexFile: null,
     removeIndexFile: null,
     createLayout: null
 }
 
-export default DocumentRow;
+export default withTranslation()(DocumentRow);

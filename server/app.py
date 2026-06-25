@@ -3,6 +3,8 @@ import os
 import random
 import shutil
 import string
+import time
+import uuid
 from datetime import timedelta
 from http import HTTPStatus
 from threading import Lock
@@ -50,9 +52,12 @@ from src.utils.file import get_file_extension
 from src.utils.file import get_file_layouts
 from src.utils.file import get_file_parsed
 from src.utils.file import get_filesystem
+from src.utils.file import get_inherited_config
 from src.utils.file import get_structure_info
 from src.utils.file import get_word_count
+from src.utils.file import INPUTS_PATH
 from src.utils.file import json_to_text
+from src.utils.file import OUTPUTS_PATH
 from src.utils.file import PRIVATE_PATH
 from src.utils.file import save_file_layouts
 from src.utils.file import TEMP_PATH
@@ -138,7 +143,9 @@ lock_system = dict()
 
 RESULT_TYPE_TO_EXTENSION = {
     "pdf_indexed": "pdf",
+    "pdf_indexed_uncompressed": "pdf",
     "pdf": "pdf",
+    "pdf_uncompressed": "pdf",
     "txt": "txt",
     "txt_delimited": "txt",
     "csv": "csv",
@@ -163,40 +170,69 @@ def bad_request(message: str = "Bad request syntax or unsupported method"):
 
 
 def format_path(request_data):
+    """
+    Format request path to get inputs_path, files_path, and outputs_path.
+
+    Returns: (inputs_path, files_path, outputs_path, is_private)
+    """
     is_private = "_private" in request_data and (
         request_data["_private"] == "true" or request_data["_private"] is True
     )
+    stripped_path = request_data["path"].strip("/")
+
     if is_private:
-        stripped_path = request_data["path"].strip("/")
         private_space = stripped_path.split("/")[0]
         if private_space == "":  # path for private space must start with space ID
             return bad_request("Path in private space must start with space ID")
-        return safe_join(PRIVATE_PATH, stripped_path), True
+        # For private spaces, use subdirectories within the private space
+        relative_path = "/".join(stripped_path.split("/")[1:])  # path without space ID
+        inputs_path = safe_join(f"{PRIVATE_PATH}/{private_space}/_inputs", relative_path)
+        files_path = safe_join(f"{PRIVATE_PATH}/{private_space}/_files", relative_path)
+        outputs_path = safe_join(f"{PRIVATE_PATH}/{private_space}/_outputs", relative_path)
     else:
-        return safe_join(FILES_PATH, request_data["path"].strip("/")), False
+        inputs_path = safe_join(INPUTS_PATH, stripped_path)
+        files_path = safe_join(FILES_PATH, stripped_path)
+        outputs_path = safe_join(OUTPUTS_PATH, stripped_path)
+
+    return inputs_path, files_path, outputs_path, is_private
 
 
 def format_filesystem_path(request_data):
+    """
+    Format request path for filesystem operations.
+
+    Returns: (inputs_path, files_path, outputs_path, inputs_base, files_base, private_space, is_private)
+    """
     is_private = "_private" in request_data and (
         request_data["_private"] == "true" or request_data["_private"] is True
     )
     private_space = None
-    filesystem_path = FILES_PATH
+
     if is_private:
         stripped_path = request_data["path"].strip("/")
         private_space = stripped_path.split("/")[0]
         if private_space == "":  # path for private space must start with space ID
             return bad_request("Path in private space must start with space ID")
-        filesystem_path = safe_join(PRIVATE_PATH, private_space)
-        if filesystem_path is None:
-            abort(HTTPStatus.NOT_FOUND)
-        path = safe_join(PRIVATE_PATH, stripped_path)
-    else:
-        path = safe_join(FILES_PATH, request_data["path"].strip("/"))
 
-    if path is None:
+        # Base paths for the private space
+        inputs_base = f"{PRIVATE_PATH}/{private_space}/_inputs"
+        files_base = f"{PRIVATE_PATH}/{private_space}/_files"
+
+        # Full paths including the relative path
+        relative_path = "/".join(stripped_path.split("/")[1:])  # path without space ID
+        inputs_path = safe_join(inputs_base, relative_path) if relative_path else inputs_base
+        files_path = safe_join(files_base, relative_path) if relative_path else files_base
+        outputs_path = safe_join(f"{PRIVATE_PATH}/{private_space}/_outputs", relative_path)
+    else:
+        inputs_base = INPUTS_PATH
+        files_base = FILES_PATH
+        inputs_path = safe_join(INPUTS_PATH, request_data["path"].strip("/"))
+        files_path = safe_join(FILES_PATH, request_data["path"].strip("/"))
+        outputs_path = safe_join(OUTPUTS_PATH, request_data["path"].strip("/"))
+
+    if inputs_path is None or files_path is None:
         abort(HTTPStatus.NOT_FOUND)
-    return path, filesystem_path, private_space, is_private
+    return inputs_path, files_path, outputs_path, inputs_base, files_base, private_space, is_private
 
 
 # Endpoint requires a non-empty 'path' argument
@@ -284,16 +320,16 @@ def ignore_csrf_if_exempt():
 @app.route("/files", methods=["GET"])
 def get_file_system():
     try:
-        # TODO: alter frontend to use info of "current folder", and reply with info of requested folder
+        # Get filesystem structure from _inputs, metadata from _files
         if "path" not in request.values or request.values["path"] == "":
-            filesystem = get_filesystem(FILES_PATH)
+            filesystem = get_filesystem(INPUTS_PATH)
             filesystem["maxAge"] = os.environ.get("MAX_PRIVATE_SPACE_AGE", "1")
             return filesystem
 
-        _, filesystem_path, private_space, is_private = format_filesystem_path(
+        _, _, _, inputs_base, files_base, private_space, is_private = format_filesystem_path(
             request.values
         )
-        filesystem = get_filesystem(filesystem_path, private_space, is_private)
+        filesystem = get_filesystem(inputs_base, private_space, is_private)
         filesystem["maxAge"] = os.environ.get("MAX_PRIVATE_SPACE_AGE", "1")
         return filesystem
     except FileNotFoundError:
@@ -303,14 +339,14 @@ def get_file_system():
 @app.route("/info", methods=["GET"])
 def get_info():
     try:
-        # TODO: alter frontend to use info of "current folder", and reply with info of requested folder
+        # Get info using _inputs for structure, _files for metadata
         if "path" not in request.values or request.values["path"] == "":
-            return get_filesystem(FILES_PATH)
+            return get_filesystem(INPUTS_PATH)
 
-        _, filesystem_path, private_space, is_private = format_filesystem_path(
+        _, _, _, inputs_base, files_base, private_space, is_private = format_filesystem_path(
             request.values
         )
-        return {"info": get_structure_info(filesystem_path, private_space, is_private)}
+        return {"info": get_structure_info(inputs_base, files_base, private_space, is_private)}
     except FileNotFoundError:
         abort(HTTPStatus.NOT_FOUND)
 
@@ -325,8 +361,8 @@ def create_folder():
     ):
         return bad_request("Missing parameter 'path' or 'folder'")
 
-    path, _ = format_path(data)
-    if path is None:
+    inputs_path, files_path, outputs_path, is_private = format_path(data)
+    if inputs_path is None or files_path is None:
         abort(HTTPStatus.NOT_FOUND)
 
     folder = data["folder"]
@@ -337,13 +373,19 @@ def create_folder():
             "error": "O nome da pasta não pode começar com '_' nem conter '/' ou '\\'",
         }
 
-    new_folder_path = safe_join(path, folder)
-    if os.path.exists(new_folder_path):
+    # Check if folder exists in _inputs
+    new_inputs_folder = safe_join(inputs_path, folder)
+    new_files_folder = safe_join(files_path, folder)
+
+    if os.path.exists(new_inputs_folder):
         return {"success": False, "error": "Já existe uma pasta com esse nome"}
 
-    os.mkdir(new_folder_path)
+    # Create folder in both _inputs and _files
+    os.makedirs(new_inputs_folder, exist_ok=True)
+    os.makedirs(new_files_folder, exist_ok=True)
 
-    with open(f"{new_folder_path}/_data.json", "w", encoding="utf-8") as f:
+    # Metadata goes in _files
+    with open(f"{new_files_folder}/_data.json", "w", encoding="utf-8") as f:
         json.dump(
             {
                 "type": "folder",
@@ -354,7 +396,6 @@ def create_folder():
             ensure_ascii=False,
         )
 
-    # TODO: alter front-end and response to get info only from current folder
     return {
         "success": True,
         "message": f"Pasta {folder} criada com sucesso",
@@ -364,12 +405,12 @@ def create_folder():
 @app.route("/get-text-content", methods=["GET"])
 @requires_arg_path
 def get_text_content():
-    path, is_private = format_path(request.values)
-    if path is None:
+    inputs_path, files_path, outputs_path, is_private = format_path(request.values)
+    if files_path is None:
         abort(HTTPStatus.NOT_FOUND)
-    totalPages = len(os.listdir(path + "/_ocr_results"))
-    doc, words = get_file_parsed(path, is_private)
-    data = get_data(safe_join(path, "_data.json"))
+    totalPages = len(os.listdir(files_path + "/_ocr_results"))
+    doc, words = get_file_parsed(files_path, is_private)
+    data = get_data(safe_join(files_path, "_data.json"))
     edited_without_recreate = (
         data["edited_results"] if "edited_results" in data else False
     )
@@ -385,50 +426,50 @@ def get_text_content():
 @app.route("/get_txt_delimited", methods=["GET"])
 @requires_arg_path
 def get_txt_delimited():
-    path, _ = format_path(request.values)
-    if path is None:
+    inputs_path, files_path, outputs_path, is_private = format_path(request.values)
+    if outputs_path is None:
         abort(HTTPStatus.NOT_FOUND)
-    return send_file(f"{path}/_export/_txt_delimited.txt")
+    return send_file(f"{outputs_path}/_txt_delimited.txt")
 
 
 @app.route("/get_txt", methods=["GET"])
 @requires_arg_path
 def get_txt():
-    path, _ = format_path(request.values)
-    if path is None:
+    inputs_path, files_path, outputs_path, is_private = format_path(request.values)
+    if outputs_path is None:
         abort(HTTPStatus.NOT_FOUND)
-    return send_file(f"{path}/_export/_txt.txt")
+    return send_file(f"{outputs_path}/_txt.txt")
 
 
 @app.route("/get_entities", methods=["GET"])
 @requires_arg_path
 def get_entities():
-    path, _ = format_path(request.values)
-    if path is None:
+    inputs_path, files_path, outputs_path, is_private = format_path(request.values)
+    if outputs_path is None:
         abort(HTTPStatus.NOT_FOUND)
-    return send_file(f"{path}/_export/_entities.json")
+    return send_file(f"{outputs_path}/_entities.json")
 
 
 # TODO: currently not used
 @app.route("/request_entities", methods=["GET"])
 @requires_arg_path
 def request_entities():
-    path, filesystem_path, private_space, is_private = format_filesystem_path(
+    inputs_path, files_path, outputs_path, inputs_base, files_base, private_space, is_private = format_filesystem_path(
         request.values
     )
-    data = get_data(path + "/_data.json")
+    data = get_data(files_path + "/_data.json")
 
     data["ner"] = {
         "error": False,
         "complete": False,
     }
 
-    update_json_file(f"{path}/_data.json", data)
+    update_json_file(f"{files_path}/_data.json", data)
 
-    celery.send_task("request_ner", kwargs={"data_folder": path}, ignore_result=True)
+    celery.send_task("request_ner", kwargs={"files_path": files_path, "outputs_path": outputs_path}, ignore_result=True)
     return {
         "success": True,
-        "filesystem": get_filesystem(filesystem_path, private_space, is_private),
+        "filesystem": get_filesystem(inputs_base, private_space, is_private),
     }
 
 
@@ -436,28 +477,37 @@ def request_entities():
 @app.route("/get_zip", methods=["GET"])
 @requires_arg_path
 def get_zip():
-    path, _ = format_path(request.values)
-    if path is None:
+    inputs_path, files_path, outputs_path, is_private = format_path(request.values)
+    if files_path is None:
         abort(HTTPStatus.NOT_FOUND)
     try:
-        celery.send_task("export_file", kwargs={"path": path, "filetype": "zip"}).get()
+        celery.send_task("export_file", kwargs={
+            "files_path": files_path,
+            "outputs_path": outputs_path,
+            "filetype": "zip"
+        }).get()
     except Exception:
         return {
             "success": False,
             "message": "Pelo menos um ficheiro está a ser processado. Tente mais tarde",
         }
     return send_file(
-        safe_join(path, f"{path.split('/')[-1]}.zip")
-    )  # filename == folder name
+        safe_join(outputs_path, f"{files_path.split('/')[-1]}.zip")
+    )
 
 
 @app.route("/get_pdf_indexed", methods=["GET"])
 @requires_arg_path
 def get_pdf_indexed():
-    path, _ = format_path(request.values)
-    if path is None:
+    inputs_path, files_path, outputs_path, is_private = format_path(request.values)
+    if files_path is None:
         abort(HTTPStatus.NOT_FOUND)
-    promise = celery.send_task("export_file", kwargs={"path": path, "filetype": "pdf"})
+    promise = celery.send_task("export_file", kwargs={
+        "files_path": files_path,
+        "outputs_path": outputs_path,
+        "inputs_path": inputs_path,
+        "filetype": "pdf"
+    })
     file = promise.get()
     return send_file(file)
 
@@ -465,52 +515,94 @@ def get_pdf_indexed():
 @app.route("/get_pdf", methods=["GET"])
 @requires_arg_path
 def get_pdf_simple():
-    path, _ = format_path(request.values)
-    if path is None:
+    inputs_path, files_path, outputs_path, is_private = format_path(request.values)
+    if files_path is None:
         abort(HTTPStatus.NOT_FOUND)
 
     promise = celery.send_task(
-        "export_file", kwargs={"path": path, "filetype": "pdf", "simple": True}
+        "export_file", kwargs={
+            "files_path": files_path,
+            "outputs_path": outputs_path,
+            "inputs_path": inputs_path,
+            "filetype": "pdf",
+            "simple": True
+        }
     )
     file = promise.get()
     return send_file(file)
 
 
+@app.route("/get_pdf_indexed_uncompressed", methods=["GET"])
+@requires_arg_path
+def get_pdf_indexed_uncompressed():
+    inputs_path, files_path, outputs_path, is_private = format_path(request.values)
+    if files_path is None or outputs_path is None:
+        abort(HTTPStatus.NOT_FOUND)
+    
+    doc_basename = get_file_basename(files_path)
+    uncompressed_path = f"{outputs_path}/{doc_basename}_indexed_uncompressed.pdf"
+    
+    if not os.path.exists(uncompressed_path):
+        abort(HTTPStatus.NOT_FOUND)
+    
+    return send_file(uncompressed_path)
+
+
+@app.route("/get_pdf_uncompressed", methods=["GET"])
+@requires_arg_path
+def get_pdf_simple_uncompressed():
+    inputs_path, files_path, outputs_path, is_private = format_path(request.values)
+    if files_path is None or outputs_path is None:
+        abort(HTTPStatus.NOT_FOUND)
+    
+    doc_basename = get_file_basename(files_path)
+    uncompressed_path = f"{outputs_path}/{doc_basename}_uncompressed.pdf"
+    
+    if not os.path.exists(uncompressed_path):
+        abort(HTTPStatus.NOT_FOUND)
+    
+    return send_file(uncompressed_path)
+
+
 @app.route("/get_csv", methods=["GET"])
 @requires_arg_path
 def get_csv():
-    path, _ = format_path(request.values)
-    if path is None:
+    inputs_path, files_path, outputs_path, is_private = format_path(request.values)
+    if outputs_path is None:
         abort(HTTPStatus.NOT_FOUND)
-    return send_file(f"{path}/_export/_index.csv")
+    return send_file(f"{outputs_path}/_index.csv")
 
 
 @app.route("/get_hocr", methods=["GET"])
 @requires_arg_path
 def get_hocr():
-    path, _ = format_path(request.values)
-    if path is None:
+    inputs_path, files_path, outputs_path, is_private = format_path(request.values)
+    if outputs_path is None:
         abort(HTTPStatus.NOT_FOUND)
-    return send_file(f"{path}/_export/_hocr.hocr")
+    return send_file(f"{outputs_path}/_hocr.hocr")
 
 
 @app.route("/get_alto", methods=["GET"])
 @requires_arg_path
 def get_alto():
-    path, _ = format_path(request.values)
-    if path is None:
+    inputs_path, files_path, outputs_path, is_private = format_path(request.values)
+    if outputs_path is None:
         abort(HTTPStatus.NOT_FOUND)
-    return send_file(f"{path}/_export/_xml.xml")
+    return send_file(f"{outputs_path}/_xml.xml")
 
 
 @app.route("/get_images", methods=["GET"])
 @requires_arg_path
 def get_images():
-    path, _ = format_path(request.values)
-    if path is None:
+    inputs_path, files_path, outputs_path, is_private = format_path(request.values)
+    if files_path is None:
         abort(HTTPStatus.NOT_FOUND)
 
-    promise = celery.send_task("export_file", kwargs={"path": path, "filetype": "imgs"})
+    promise = celery.send_task("export_file", kwargs={
+        "files_path": files_path,
+        "outputs_path": outputs_path,
+        "filetype": "imgs"
+    })
     file = promise.get()
     return send_file(file)
 
@@ -518,33 +610,78 @@ def get_images():
 @app.route("/get_original", methods=["GET"])
 @requires_arg_path
 def get_original():
-    path, _ = format_path(request.values)
-    if path is None:
+    inputs_path, files_path, outputs_path, is_private = format_path(request.values)
+    if inputs_path is None:
         abort(HTTPStatus.NOT_FOUND)
-    file_path = safe_join(path, path.split("/")[-1])  # filename == folder name
-    return send_file(file_path)
+    # Original file is now in _inputs directly (not in a subfolder)
+    return send_file(inputs_path)
 
 
 @app.route("/delete-path", methods=["POST"])
 @requires_json_path
 def delete_path():
-    path, filesystem_path, private_space, _ = format_filesystem_path(request.json)
+    import logging as log
+    log.info(f"DELETE-PATH: Received request with data: {request.json}")
+    
+    inputs_path, files_path, outputs_path, inputs_base, files_base, private_space, is_private = format_filesystem_path(request.json)
+    
+    log.info(f"DELETE-PATH: inputs_path={inputs_path}")
+    log.info(f"DELETE-PATH: files_path={files_path}")
+    log.info(f"DELETE-PATH: outputs_path={outputs_path}")
+    log.info(f"DELETE-PATH: exists(inputs_path)={os.path.exists(inputs_path) if inputs_path else 'None'}")
+    log.info(f"DELETE-PATH: exists(files_path)={os.path.exists(files_path) if files_path else 'None'}")
+    log.info(f"DELETE-PATH: exists(outputs_path)={os.path.exists(outputs_path) if outputs_path else 'None'}")
+    
     try:
-        # avoid deleting roots
-        # filesystem_path is either FILES_PATH or PRIVATE_PATH/private_space -> another endpoint deletes priv. spaces
+        # avoid deleting roots (only check paths that exist)
         if (
-            os.path.samefile(FILES_PATH, path)
-            or os.path.samefile(PRIVATE_PATH, path)
-            or os.path.samefile(path, filesystem_path)
+            (inputs_path and os.path.exists(inputs_path) and os.path.samefile(INPUTS_PATH, inputs_path))
+            or (files_path and os.path.exists(files_path) and os.path.samefile(FILES_PATH, files_path))
+            or (outputs_path and os.path.exists(outputs_path) and os.path.samefile(OUTPUTS_PATH, outputs_path))
+            or (inputs_path and os.path.exists(inputs_path) and os.path.samefile(PRIVATE_PATH, inputs_path))
+            or (inputs_path and os.path.exists(inputs_path) and inputs_base and os.path.samefile(inputs_path, inputs_base))
+            or (files_path and os.path.exists(files_path) and files_base and os.path.samefile(files_path, files_base))
         ):
+            log.warning("DELETE-PATH: Attempted to delete root directory, aborting")
             abort(HTTPStatus.NOT_FOUND)
 
         # FIXME: uncomment when searching feature is improved and re-enabled
-        # delete_structure(es, path)
-        shutil.rmtree(path)
-    except FileNotFoundError:
-        abort(HTTPStatus.NOT_FOUND)
+        # delete_structure(es, files_path)
 
+        deleted_something = False
+        
+        # Delete from all three locations
+        if inputs_path and os.path.exists(inputs_path):
+            if os.path.isfile(inputs_path):
+                os.remove(inputs_path)
+                log.info(f"DELETE-PATH: Removed file {inputs_path}")
+            else:
+                shutil.rmtree(inputs_path)
+                log.info(f"DELETE-PATH: Removed directory {inputs_path}")
+            deleted_something = True
+            
+        if files_path and os.path.exists(files_path):
+            shutil.rmtree(files_path)
+            log.info(f"DELETE-PATH: Removed {files_path}")
+            deleted_something = True
+            
+        if outputs_path and os.path.exists(outputs_path):
+            shutil.rmtree(outputs_path)
+            log.info(f"DELETE-PATH: Removed {outputs_path}")
+            deleted_something = True
+        
+        if not deleted_something:
+            log.warning(f"DELETE-PATH: No files found to delete")
+            abort(HTTPStatus.NOT_FOUND)
+            
+    except FileNotFoundError as e:
+        log.error(f"DELETE-PATH: FileNotFoundError - {e}")
+        abort(HTTPStatus.NOT_FOUND)
+    except Exception as e:
+        log.error(f"DELETE-PATH: Unexpected error - {e}")
+        abort(HTTPStatus.INTERNAL_SERVER_ERROR)
+
+    log.info("DELETE-PATH: Successfully deleted")
     return {
         "success": True,
         "message": "Apagado com sucesso",
@@ -554,17 +691,17 @@ def delete_path():
 @app.route("/set-upload-stuck", methods=["POST"])
 @requires_json_path
 def set_upload_stuck():
-    path, _ = format_path(request.json)
-    if path is None:
+    inputs_path, files_path, outputs_path, is_private = format_path(request.json)
+    if files_path is None:
         abort(HTTPStatus.NOT_FOUND)
 
     try:
-        data = get_data(f"{path}/_data.json")
+        data = get_data(f"{files_path}/_data.json")
     except FileNotFoundError:
         abort(HTTPStatus.NOT_FOUND)
     data["upload_stuck"] = True
     data["status"]["stage"] = "error"
-    update_json_file(f"{path}/_data.json", data)
+    update_json_file(f"{files_path}/_data.json", data)
 
     return {
         "success": True,
@@ -575,44 +712,54 @@ def set_upload_stuck():
 #####################################
 # FILES ROUTES
 #####################################
-def is_filename_reserved(path, filename):
+def is_filename_reserved(inputs_path, files_path, filename):
     """
-    Check if a filename is reserved
+    Check if a filename is reserved.
     A filename can be reserved if:
-        - It is a folder
-        - It is a file that is being processed
+        - It exists as a file or folder in _inputs
+        - It is a file that is being processed (metadata in _files)
 
-    :param path: path to the file
+    :param inputs_path: path in _inputs to check
+    :param files_path: path in _files to check metadata
     :param filename: filename to check
-
     :return: True if reserved, False otherwise
     """
-    with os.scandir(path) as dir_content:
-        for f in dir_content:
-            # If f is a folder
-            if not f.is_dir():
-                continue
-            if f.name == filename:
-                return True
+    # Check if file exists directly in _inputs
+    if os.path.exists(safe_join(inputs_path, filename)):
+        return True
 
-            data = get_data(f"{f.path}/_data.json")
-            if "original_filename" in data and data["original_filename"] == filename:
-                return True
+    # Check if there's a processing folder in _files
+    files_target = safe_join(files_path, filename)
+    if os.path.exists(files_target) and os.path.isdir(files_target):
+        return True
+
+    # Check metadata for original_filename
+    if os.path.exists(files_path):
+        with os.scandir(files_path) as dir_content:
+            for f in dir_content:
+                if not f.is_dir():
+                    continue
+                try:
+                    data = get_data(f"{f.path}/_data.json")
+                    if "original_filename" in data and data["original_filename"] == filename:
+                        return True
+                except (FileNotFoundError, json.JSONDecodeError):
+                    continue
     return False
 
 
-def find_valid_filename(path, basename, extension):
+def find_valid_filename(inputs_path, files_path, basename, extension):
     """
-    Find valid name for a file so it doesn't overwrite another file
+    Find valid name for a file so it doesn't overwrite another file.
 
-    :param path: path to the file
+    :param inputs_path: path in _inputs
+    :param files_path: path in _files
     :param basename: basename of the file
     :param extension: extension of the file
-
     :return: valid filename
     """
     id = 1
-    while is_filename_reserved(path, f"{basename} ({id}).{extension}"):
+    while is_filename_reserved(inputs_path, files_path, f"{basename} ({id}).{extension}"):
         id += 1
 
     return f"{basename} ({id}).{extension}"
@@ -631,27 +778,52 @@ def prepare_upload():
     if "name" not in data or data["name"] == "":
         return bad_request("Missing parameter 'name'")
 
-    path, filesystem_path, private_space, is_private = format_filesystem_path(data)
+    inputs_path, files_path, outputs_path, inputs_base, files_base, private_space, is_private = format_filesystem_path(data)
     filename = data["name"]
 
-    if is_filename_reserved(path, filename):
+    if is_filename_reserved(inputs_path, files_path, filename):
         basename = get_file_basename(filename)
         extension = get_file_extension(filename)
-        filename = find_valid_filename(path, basename, extension)
+        filename = find_valid_filename(inputs_path, files_path, basename, extension)
 
-    target = safe_join(path, filename)
+    # Path for original file in _inputs
+    inputs_target = safe_join(inputs_path, filename)
+    # Path for document folder in _files (named after the file)
+    files_target = safe_join(files_path, filename)
+    # Path for outputs in _outputs (named after the file)
+    outputs_target = safe_join(outputs_path, filename)
 
-    # Create document folder and subfolders
-    os.mkdir(target)
-    os.mkdir(target + "/_export")
-    os.mkdir(target + "/_images")
-    os.mkdir(target + "/_layouts")
-    os.mkdir(target + "/_ocr_results")
-    os.mkdir(target + "/_pages")
-    os.mkdir(target + "/_thumbnails")
+    # Ensure parent directories exist
+    os.makedirs(inputs_path, exist_ok=True)
+    os.makedirs(files_path, exist_ok=True)
+    os.makedirs(outputs_path, exist_ok=True)
+
+    # Ensure parent folder has _data.json (for proper folder metadata)
+    if files_path != FILES_PATH and not os.path.exists(f"{files_path}/_data.json"):
+        with open(f"{files_path}/_data.json", "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "type": "folder",
+                    "creation": get_current_time(),
+                },
+                f,
+                indent=2,
+                ensure_ascii=False,
+            )
+
+    # Create document metadata folder in _files with subfolders
+    os.makedirs(files_target, exist_ok=True)
+    os.makedirs(files_target + "/_images", exist_ok=True)
+    os.makedirs(files_target + "/_layouts", exist_ok=True)
+    os.makedirs(files_target + "/_ocr_results", exist_ok=True)
+    os.makedirs(files_target + "/_pages", exist_ok=True)
+    os.makedirs(files_target + "/_thumbnails", exist_ok=True)
+
+    # Create outputs folder
+    os.makedirs(outputs_target, exist_ok=True)
 
     extension = filename.split(".")[-1]
-    with open(f"{target}/_data.json", "w", encoding="utf-8") as f:
+    with open(f"{files_target}/_data.json", "w", encoding="utf-8") as f:
         json.dump(
             {
                 "type": "file",
@@ -673,13 +845,25 @@ def prepare_upload():
     return {"success": True, "filename": filename}
 
 
-def join_chunks(target_path, filename, total_count, temp_file_path):
-    # Save the file
-    with open(f"{target_path}/{filename}", "wb") as f:
+def join_chunks(inputs_target, files_target, filename, total_count, temp_file_path):
+    """
+    Join uploaded chunks into the final file.
+
+    :param inputs_target: path where the original file should be saved in _inputs
+    :param files_target: path to document folder in _files
+    :param filename: the filename
+    :param total_count: total number of chunks
+    :param temp_file_path: path to temporary chunk storage
+    """
+    # Save the file to _inputs
+    with open(inputs_target, "wb") as f:
         for i in range(total_count):
             with open(f"{temp_file_path}/{i + 1}", "rb") as chunk:
                 f.write(chunk.read())
-    celery.send_task("prepare_file", kwargs={"path": target_path}, ignore_result=True)
+    celery.send_task("prepare_file", kwargs={
+        "inputs_path": inputs_target,
+        "files_path": files_target
+    }, ignore_result=True)
     shutil.rmtree(temp_file_path)
 
 
@@ -703,24 +887,28 @@ def upload_file():
             "Missing file or parameter 'name', 'counter', or 'totalCount'"
         )
 
-    path, _ = format_path(request.form)
+    inputs_path, files_path, outputs_path, is_private = format_path(request.form)
     file = request.files["file"]
     filename = request.form["name"]
     counter = int(request.form["counter"])
     total_count = int(request.form["totalCount"])
 
-    temp_filename = safe_join(path, f"_{filename}").replace("/", "_")
-    target_path = safe_join(path, filename)  # path for document data is "path/filename"
-    file_path = safe_join(
-        target_path, filename
-    )  # file stored as "path/filename/filename"
+    temp_filename = safe_join(files_path, f"_{filename}").replace("/", "_")
+    # Original file goes to _inputs directly
+    inputs_target = safe_join(inputs_path, filename)
+    # Document metadata folder in _files
+    files_target = safe_join(files_path, filename)
 
     # If only one chunk, save the file directly
     if total_count == 1:
-        file.save(file_path)
+        # Save original file to _inputs
+        file.save(inputs_target)
 
         celery.send_task(
-            "prepare_file", kwargs={"path": target_path}, ignore_result=True
+            "prepare_file", kwargs={
+                "inputs_path": inputs_target,
+                "files_path": files_target
+            }, ignore_result=True
         )
 
         return {"success": True, "finished": True}
@@ -746,19 +934,186 @@ def upload_file():
         chunks_saved = len(os.listdir(f"{temp_file_path}"))
         stored = round(100 * chunks_saved / total_count, 2)
 
-        update_json_file(f"{target_path}/_data.json", {"stored": stored})
+        update_json_file(f"{files_target}/_data.json", {"stored": stored})
 
         if chunks_saved == total_count:
             del lock_system[temp_filename]
 
             Thread(
                 target=join_chunks,
-                args=(target_path, filename, total_count, temp_file_path),
+                args=(inputs_target, files_target, filename, total_count, temp_file_path),
             ).start()
 
             return {"success": True, "finished": True}
 
     return {"success": True, "finished": False}
+
+
+@app.route("/sync-inputs", methods=["POST"])
+def sync_inputs():
+    """
+    Scan the _inputs folder for files that were added externally (not through upload)
+    and import them into the system by creating the necessary metadata and folder structure.
+    
+    Parameters:
+        - path: folder path to scan (relative to _inputs)
+        - recursive: whether to scan subfolders (default: false)
+        - _private: whether this is a private space
+    """
+    data = request.json or {}
+    recursive = data.get("recursive", False)
+    
+    # When recursive=True, always scan from root to find ALL new files in the entire system
+    # When recursive=False, scan only the current folder
+    if recursive:
+        # Always start from root when doing recursive sync
+        inputs_scan_path = INPUTS_PATH
+        files_scan_path = FILES_PATH
+        outputs_scan_path = OUTPUTS_PATH
+        is_private = "_private" in data and (data["_private"] == "true" or data["_private"] is True)
+        if is_private:
+            # For private spaces, we need to scan from the private space root
+            stripped_path = data.get("path", "").strip("/")
+            private_space = stripped_path.split("/")[0] if stripped_path else ""
+            if private_space:
+                inputs_scan_path = f"{PRIVATE_PATH}/{private_space}/_inputs"
+                files_scan_path = f"{PRIVATE_PATH}/{private_space}/_files"
+                outputs_scan_path = f"{PRIVATE_PATH}/{private_space}/_outputs"
+    elif "path" not in data or data["path"] == "":
+        # Root level, non-recursive
+        inputs_scan_path = INPUTS_PATH
+        files_scan_path = FILES_PATH
+        outputs_scan_path = OUTPUTS_PATH
+        is_private = False
+    else:
+        # Non-recursive scan of specific folder
+        inputs_scan_path, files_scan_path, outputs_scan_path, _, _, _, is_private = format_filesystem_path(data)
+    
+    if inputs_scan_path is None or not os.path.exists(inputs_scan_path):
+        return {"success": False, "error": "Path not found"}
+    
+    imported = []
+    skipped = 0
+    
+    def process_item(inputs_path, files_path, outputs_path, item_name, is_file):
+        """Process a single file or folder found in _inputs."""
+        nonlocal imported, skipped
+        
+        item_inputs_path = f"{inputs_path}/{item_name}"
+        item_files_path = f"{files_path}/{item_name}"
+        item_outputs_path = f"{outputs_path}/{item_name}"
+        data_json_path = f"{item_files_path}/_data.json"
+        
+        # Skip if already has metadata
+        if os.path.exists(data_json_path):
+            skipped += 1
+            return
+        
+        if is_file:
+            # Check if it's an allowed file type
+            extension = item_name.split(".")[-1].lower() if "." in item_name else ""
+            if extension not in ALLOWED_EXTENSIONS:
+                skipped += 1
+                return
+            
+            # Create document metadata folder in _files with subfolders
+            os.makedirs(item_files_path, exist_ok=True)
+            os.makedirs(f"{item_files_path}/_images", exist_ok=True)
+            os.makedirs(f"{item_files_path}/_layouts", exist_ok=True)
+            os.makedirs(f"{item_files_path}/_ocr_results", exist_ok=True)
+            os.makedirs(f"{item_files_path}/_pages", exist_ok=True)
+            os.makedirs(f"{item_files_path}/_thumbnails", exist_ok=True)
+            
+            # Create outputs folder
+            os.makedirs(item_outputs_path, exist_ok=True)
+            
+            # Create initial _data.json
+            with open(data_json_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "type": "file",
+                        "extension": extension if extension in ALLOWED_EXTENSIONS else "other",
+                        "stored": 0.00,
+                        "creation": get_current_time(),
+                "status": {
+                    "stage": "uploading",
+                    "message": "A preparar ficheiro...",
+                },
+                    },
+                    f,
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            
+            # Call prepare_file task to extract pages and create thumbnails
+            celery.send_task(
+                "prepare_file",
+                kwargs={
+                    "inputs_path": item_inputs_path,
+                    "files_path": item_files_path
+                },
+                ignore_result=True
+            )
+            
+            imported.append({"path": item_name, "type": "file"})
+        else:
+            # It's a folder - create metadata
+            os.makedirs(item_files_path, exist_ok=True)
+            with open(data_json_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "type": "folder",
+                        "creation": get_current_time(),
+                    },
+                    f,
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            imported.append({"path": item_name, "type": "folder"})
+    
+    def scan_directory(inputs_path, files_path, outputs_path):
+        """Scan a directory for new files/folders."""
+        if not os.path.exists(inputs_path) or not os.path.isdir(inputs_path):
+            return
+        
+        # Ensure parent folder has _data.json
+        if files_path != FILES_PATH and not os.path.exists(f"{files_path}/_data.json"):
+            os.makedirs(files_path, exist_ok=True)
+            with open(f"{files_path}/_data.json", "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "type": "folder",
+                        "creation": get_current_time(),
+                    },
+                    f,
+                    indent=2,
+                    ensure_ascii=False,
+                )
+        
+        for item in os.scandir(inputs_path):
+            if item.name.startswith("_") or item.name.startswith("."):
+                continue
+            
+            if item.is_file():
+                process_item(inputs_path, files_path, outputs_path, item.name, is_file=True)
+            elif item.is_dir():
+                process_item(inputs_path, files_path, outputs_path, item.name, is_file=False)
+                if recursive:
+                    scan_directory(
+                        f"{inputs_path}/{item.name}",
+                        f"{files_path}/{item.name}",
+                        f"{outputs_path}/{item.name}"
+                    )
+    
+    # Start scanning from the current folder
+    scan_directory(inputs_scan_path, files_scan_path, outputs_scan_path)
+    
+    return {
+        "success": True,
+        "imported": imported,
+        "skipped": skipped,
+        "message": f"Imported {len(imported)} items, skipped {skipped}"
+    }
 
 
 @app.route("/default-config", methods=["GET"])
@@ -797,17 +1152,42 @@ def get_presets_list():
     return config_names
 
 
+@app.route("/get-config", methods=["GET"])
+@requires_arg_path
+def get_doc_config():
+    """
+    Get the saved OCR config for a specific document.
+    Returns the config object or null if using default/not set.
+    """
+    inputs_path, files_path, outputs_path, is_private = format_path(request.values)
+    if files_path is None:
+        abort(HTTPStatus.NOT_FOUND)
+
+    data_path = f"{files_path}/_data.json"
+    try:
+        data = get_data(data_path)
+    except FileNotFoundError:
+        abort(HTTPStatus.NOT_FOUND)
+
+    config = data.get("config", None)
+    # Return null if no config or if set to "default"
+    if config == "default":
+        config = None
+
+    return {"success": True, "config": config}
+
+
 @app.route("/save-config", methods=["POST"])
 @requires_json_path
 def configure_ocr():
     req_data = request.json
     if "config" not in req_data:
         return bad_request("Missing parameter 'config'")
-    path, _ = format_path(req_data)
-    if path is None:
+    inputs_path, files_path, outputs_path, is_private = format_path(req_data)
+    if files_path is None:
         abort(HTTPStatus.NOT_FOUND)
 
-    data_path = f"{path}/_data.json"
+    data_path = f"{files_path}/_data.json"
     try:
         data = get_data(data_path)
     except FileNotFoundError:
@@ -831,7 +1211,7 @@ def request_ocr():
 
     JSON parameters:
     - path: path to the file/folder\n
-    - config: configuration to be used in OCR\n
+    - config: configuration to be used in OCR (dict or preset name string)\n
     - multiple: if it is a folder or not\n
     """
 
@@ -842,69 +1222,111 @@ def request_ocr():
         }
 
     req_data = request.json
-    path, _ = format_path(req_data)
-    if path is None:
+    inputs_path, files_path, outputs_path, is_private = format_path(req_data)
+    if files_path is None:
         abort(HTTPStatus.NOT_FOUND)
 
     config = req_data["config"] if "config" in req_data else None
+    
+    # If config is a preset name (string), load the preset file
+    if config is not None and isinstance(config, str):
+        preset_name = config
+        preset_path = safe_join(CONFIG_FILES_LOCATION, f"{preset_name}.json")
+        if preset_path and os.path.exists(preset_path):
+            try:
+                with open(preset_path, "r", encoding="utf-8") as f:
+                    config = json.load(f)
+            except (json.JSONDecodeError, IOError) as e:
+                log.error(f"Failed to load preset '{preset_name}': {e}")
+                return {
+                    "success": False,
+                    "message": f"Erro ao carregar preset '{preset_name}'",
+                }
+        else:
+            return {
+                "success": False,
+                "message": f"Preset '{preset_name}' não existe",
+            }
+    
     multiple = req_data["multiple"] if "multiple" in req_data else False
+    config_strategy = req_data.get("config_strategy", "override_all")
 
     if multiple:
-        files = [
-            f.path
-            for f in os.scandir(path)
-            if f.is_dir() and get_data(f"{f.path}/_data.json")["type"] == "file"
+        # For folder OCR, scan _files for document folders
+        files_list = [
+            (f.path, f"{outputs_path}/{f.name}")
+            for f in os.scandir(files_path)
+            if f.is_dir() and not f.name.startswith("_") and get_data(f"{f.path}/_data.json")["type"] == "file"
         ]
-    else:
-        files = [path]
+        log.info(f"📁 FOLDER OCR: Found {len(files_list)} file(s) to process in folder: {files_path}")
+        
+        # Initialize each file's status
+        for idx, (f_path, o_path) in enumerate(files_list, 1):
+            data_path = f"{f_path}/_data.json"
+            try:
+                data = get_data(data_path)
+            except FileNotFoundError:
+                abort(HTTPStatus.INTERNAL_SERVER_ERROR)
+            
+            basename = get_file_basename(f_path)
+            log.info(f"📄 Initializing file {idx}/{len(files_list)}: {basename}")
 
-    for f in files:
-        data_path = f"{f}/_data.json"
-        try:
-            data = get_data(data_path)
-        except FileNotFoundError:
-            abort(
-                HTTPStatus.INTERNAL_SERVER_ERROR
-            )  # TODO: improve feedback to users on error
+            # Determine which config to use based on strategy
+            if config_strategy == "override_all":
+                # Use folder config if provided, otherwise file config
+                file_config = config if config else (data.get("config") if data.get("config") != "default" else None)
+                if file_config is None:
+                    inherited = get_inherited_config(f_path, is_private)
+                    if inherited:
+                        file_config = inherited
+                        
+            elif config_strategy == "respect_individual":
+                # Always use file's own config, ignore folder config
+                file_config = None
+                if "config" in data and data["config"] != "default":
+                    file_config = data["config"]
+                else:
+                    inherited = get_inherited_config(f_path, is_private)
+                    if inherited:
+                        file_config = inherited
+                        
+            elif config_strategy == "hybrid":
+                # Use file config if exists, otherwise use folder config
+                file_config = None
+                if "config" in data and data["config"] != "default":
+                    file_config = data["config"]  # File has custom config, use it
+                elif config:
+                    file_config = config  # No file config, use folder config
+                else:
+                    inherited = get_inherited_config(f_path, is_private)
+                    if inherited:
+                        file_config = inherited
+            else:
+                # Default fallback behavior (same as override_all)
+                file_config = config if config else (data.get("config") if data.get("config") != "default" else None)
+                if file_config is None:
+                    inherited = get_inherited_config(f_path, is_private)
+                    if inherited:
+                        file_config = inherited
 
-        # Replace specified config with saved config, if exists
-        if config is None and "config" in data:
-            config = data["config"]
+            # Clean up old results
+            results_path = f"{f_path}/_ocr_results"
+            if os.path.exists(results_path):
+                shutil.rmtree(results_path)
+            os.makedirs(f"{f_path}/_ocr_results", exist_ok=True)
 
-        # Remove indexed pages, which will become outdated
-        results_path = f"{f}/_ocr_results"
+            if os.path.exists(o_path):
+                shutil.rmtree(o_path)
+            os.makedirs(o_path, exist_ok=True)
 
-        # FIXME: uncomment when searching feature is improved and re-enabled
-        """
-        pages = [
-            f
-            for f in os.scandir(results_path)
-            if os.path.splitext(f.name)[1] == ".json"
-        ]
-
-        if data.get("indexed", False):
-            for page in pages:
-                page_id = generate_uuid(page.path)
-                try:
-                    es.delete_document(page_id)
-                except NotFoundError:
-                    continue
-        """
-
-        # Delete previous results
-        if os.path.exists(results_path):
-            shutil.rmtree(results_path)
-        if os.path.exists(f"{f}/_export"):
-            shutil.rmtree(f"{f}/_export")
-        os.mkdir(f"{f}/_ocr_results")
-        os.mkdir(f"{f}/_export")
-
-        data.update(
-            {
+            # Update status to queued
+            data.update({
                 "ocr": {"progress": 0},
                 "status": {
-                    "stage": "ocr",
-                    "message": "A começar...",
+                    "stage": "queued",
+                    "message": f"queued file",
+                "message_current": idx,
+                "message_total": len(files_list),
                 },
                 "pdf": {"complete": False},
                 "pdf_indexed": {"complete": False},
@@ -916,20 +1338,153 @@ def request_ocr():
                 "xml": {"complete": False},
                 "zip": {"complete": False},
                 "indexed": False,
+            })
+            
+            if file_config:
+                data["config"] = file_config
+            
+            update_json_file(data_path, data)
+
+            if os.path.exists(f"{f_path}/_images"):
+                shutil.rmtree(f"{f_path}/_images")
+        
+        # Check folder concurrency limit and queue management
+        from src.utils.system_settings import get_system_settings, update_system_setting
+        
+        settings = get_system_settings()
+        max_concurrent = settings.get("max_concurrent_folders", 1)
+        active_folders = settings.get("active_folders", [])
+        
+        log.info(f"📊 FOLDER OCR: max_concurrent={max_concurrent}, active_count={len(active_folders)}, queued_count={len(settings.get('queued_folders', []))}")
+        
+        folder_id = str(uuid.uuid4())  # unique ID for this folder operation
+        
+        if len(active_folders) < max_concurrent:
+            # Start processing immediately
+            folder_entry = {
+                "id": folder_id,
+                "path": files_path,
+                "started_at": time.time()
             }
-        )
+            active_folders.append(folder_entry)
+            update_system_setting("active_folders", active_folders)
+            
+            log.info(f"➕ FOLDER OCR: Added to active_folders [folder_id: {folder_id}, active_count_after: {len(active_folders)}]")
+            
+            # For "respect_individual" strategy, pass None so each file uses its own config
+            task_config = None if config_strategy == "respect_individual" else config
+            
+            # Queue sequential processing via new task
+            celery.send_task(
+                "process_folder_sequential",
+                kwargs={
+                    "folder_id": folder_id,
+                    "files_list": files_list,
+                    "config": task_config,
+                    "is_private": is_private
+                },
+                ignore_result=True
+            )
+            
+            log.info(f"✅ FOLDER OCR: Sequential processing started for {len(files_list)} file(s) [folder_id: {folder_id}]")
+        else:
+            # Queue for later
+            # For "respect_individual" strategy, pass None so each file uses its own config
+            task_config = None if config_strategy == "respect_individual" else config
+            
+            queued_folders = settings.get("queued_folders", [])
+            queued_folders.append({
+                "id": folder_id,
+                "path": files_path,
+                "files_list": files_list,
+                "config": task_config,
+                "is_private": is_private,
+                "queued_at": time.time()
+            })
+            update_system_setting("queued_folders", queued_folders)
+            
+            # Update all files in folder to show "folder queued" status
+            for f_path, _ in files_list:
+                data_path = f"{f_path}/_data.json"
+                data = get_data(data_path)
+                data["status"] = {
+                    "stage": "queued",
+                    "message": "folder queued",
+                }
+                update_json_file(data_path, data)
+            
+            log.info(f"📋 FOLDER OCR: Queued {len(files_list)} file(s) for later processing [folder_id: {folder_id}, position: {len(queued_folders)}]")
+    else:
+        # Single file processing - keep existing immediate queue behavior
+        files_list = [(files_path, outputs_path)]
+        
+        f_path, o_path = files_list[0]
+        data_path = f"{f_path}/_data.json"
+        try:
+            data = get_data(data_path)
+        except FileNotFoundError:
+            abort(HTTPStatus.INTERNAL_SERVER_ERROR)
+        
+        basename = get_file_basename(f_path)
+        log.info(f"📄 Starting OCR for: {basename}")
+
+        # Determine which config to use
+        file_config = config
+        if file_config is None:
+            if "config" in data and data["config"] != "default":
+                file_config = data["config"]
+            else:
+                inherited = get_inherited_config(f_path, is_private)
+                if inherited:
+                    file_config = inherited
+
+        # Clean up old results
+        results_path = f"{f_path}/_ocr_results"
+        if os.path.exists(results_path):
+            shutil.rmtree(results_path)
+        os.makedirs(f"{f_path}/_ocr_results", exist_ok=True)
+
+        if os.path.exists(o_path):
+            shutil.rmtree(o_path)
+        os.makedirs(o_path, exist_ok=True)
+
+        data.update({
+            "ocr": {"progress": 0},
+            "status": {
+                "stage": "ocr",
+                "message": "A começar...",
+            },
+            "pdf": {"complete": False},
+            "pdf_indexed": {"complete": False},
+            "txt": {"complete": False},
+            "txt_delimited": {"complete": False},
+            "csv": {"complete": False},
+            "ner": {"complete": False},
+            "hocr": {"complete": False},
+            "xml": {"complete": False},
+            "zip": {"complete": False},
+            "indexed": False,
+        })
+        
+        if file_config:
+            data["config"] = file_config
+        
         update_json_file(data_path, data)
 
-        if os.path.exists(f"{f}/_images"):
-            shutil.rmtree(f"{f}/_images")
+        if os.path.exists(f"{f_path}/_images"):
+            shutil.rmtree(f"{f_path}/_images")
 
         celery.send_task(
-            "file_ocr", kwargs={"path": f, "config": config}, ignore_result=True
+            "file_ocr", kwargs={
+                "files_path": f_path,
+                "outputs_path": o_path,
+                "config": file_config
+            }, ignore_result=True
         )
-
+    
     return {
         "success": True,
-        "message": "O OCR começou, por favor aguarde",
+        "message": "ocr started",
     }
 
 
@@ -1046,6 +1601,7 @@ def submit_text():
 
     try:
         data = get_data(data_path)
+        log.info(f"[DEBUG submit_text] Loaded data from {data_path}, config is: {data.get('config', 'NO CONFIG KEY')}")
         if not remake_files:
             data["edited_results"] = True
         elif "edited_results" in data:
@@ -1071,8 +1627,23 @@ def submit_text():
     update_json_file(data_path, data_update)
 
     if remake_files:
+        log.info(f"[DEBUG submit_text] Sending to make_changes with config: {data.get('config', 'NO CONFIG KEY')}")
+        # Construct outputs_path from files_path
+        if is_private:
+            # For private spaces: PRIVATE_PATH/space_id/_files/... -> PRIVATE_PATH/space_id/_outputs/...
+            outputs_path = path.replace("/_files/", "/_outputs/")
+        else:
+            # For public: FILES_PATH/... -> OUTPUTS_PATH/...
+            outputs_path = path.replace(FILES_PATH, OUTPUTS_PATH)
+        
         celery.send_task(
-            "make_changes", kwargs={"path": path, "data": data}, ignore_result=True
+            "make_changes", 
+            kwargs={
+                "files_path": path, 
+                "outputs_path": outputs_path,
+                "data": data
+            }, 
+            ignore_result=True
         )
 
     return {"success": True}
@@ -1141,9 +1712,17 @@ def create_private_space():
                 ensure_ascii=False,
             )
 
-    os.mkdir(f"{PRIVATE_PATH}/{space_id}")
+    # Create the private space directory
+    space_path = f"{PRIVATE_PATH}/{space_id}"
+    os.mkdir(space_path)
 
-    with open(f"{PRIVATE_PATH}/{space_id}/_data.json", "w", encoding="utf-8") as f:
+    # Create the three subdirectories for the new structure
+    os.mkdir(f"{space_path}/_inputs")
+    os.mkdir(f"{space_path}/_files")
+    os.mkdir(f"{space_path}/_outputs")
+
+    # Create space metadata
+    with open(f"{space_path}/_data.json", "w", encoding="utf-8") as f:
         json.dump(
             {
                 "type": "folder",
@@ -1163,11 +1742,11 @@ def create_private_space():
 @app.route("/get-layouts", methods=["GET"])
 @requires_arg_path
 def get_layouts():
-    path, is_private = format_path(request.values)
-    if path is None:
+    inputs_path, files_path, outputs_path, is_private = format_path(request.values)
+    if files_path is None:
         abort(HTTPStatus.NOT_FOUND)
     try:
-        layouts, segmenting = get_file_layouts(path, is_private)
+        layouts, segmenting = get_file_layouts(files_path, is_private)
     except FileNotFoundError:
         abort(HTTPStatus.NOT_FOUND)
     return {"layouts": layouts, "segmenting": segmenting}
@@ -1180,21 +1759,21 @@ def save_layouts():
     if "layouts" not in data:
         return bad_request("Missing parameter 'layouts'")
 
-    path, _ = format_path(data)
-    if path is None:
+    inputs_path, files_path, outputs_path, is_private = format_path(data)
+    if files_path is None:
         abort(HTTPStatus.NOT_FOUND)
 
-    doc_data_path = f"{path}/_data.json"
+    doc_data_path = f"{files_path}/_data.json"
     lock_path = f"{doc_data_path}.lock"
     lock = FileLock(lock_path)
     with lock:
-        doc_data = get_data(f"{path}/_data.json", lock=lock)
+        doc_data = get_data(f"{files_path}/_data.json", lock=lock)
         if "segmenting" in doc_data and doc_data["segmenting"]:
             return {"segmenting": True}
 
     layouts = data["layouts"]
     try:
-        save_file_layouts(path, layouts)
+        save_file_layouts(files_path, layouts)
     except FileNotFoundError:
         abort(HTTPStatus.NOT_FOUND)
     return {"success": True}
@@ -1204,26 +1783,26 @@ def save_layouts():
 @app.route("/generate-automatic-layouts", methods=["GET"])
 @requires_arg_path
 def generate_automatic_layouts():
-    path, is_private = format_path(request.values)
-    if path is None:
+    inputs_path, files_path, outputs_path, is_private = format_path(request.values)
+    if files_path is None:
         abort(HTTPStatus.NOT_FOUND)
 
     use_hdbscan = False
     if "use_hdbscan" in request.values:
         use_hdbscan = request.values["use_hdbscan"] in ("true", "True")
 
-    data_path = f"{path}/_data.json"
+    data_path = f"{files_path}/_data.json"
     lock_path = f"{data_path}.lock"
     lock = FileLock(lock_path)
     with lock:
-        data = get_data(f"{path}/_data.json", lock=lock)
+        data = get_data(f"{files_path}/_data.json", lock=lock)
         if "segmenting" in data and data["segmenting"]:
             return {"segmenting": True}
     try:
         celery.send_task(
-            "auto_segment", kwargs={"path": path, "use_hdbscan": use_hdbscan}
+            "auto_segment", kwargs={"path": files_path, "use_hdbscan": use_hdbscan}
         ).get(timeout=60)
-        layouts, segmenting = get_file_layouts(path, is_private)
+        layouts, segmenting = get_file_layouts(files_path, is_private)
         return {"layouts": layouts, "segmenting": segmenting}
     except FileNotFoundError:
         abort(HTTPStatus.NOT_FOUND)
@@ -1259,6 +1838,41 @@ def api_perform_ocr():
 
     file = request.files["file"]
     config = request.form.get("config", None)
+    
+    # Get compression settings (can be sent separately when using presets)
+    compress_override = request.form.get("compress", None)
+    
+    # Handle config parameter: can be preset name (string), JSON string (dict), or None
+    if config is not None and config != "":
+        # Try to parse as JSON first (for dict configs)
+        try:
+            config = json.loads(config)
+        except (json.JSONDecodeError, TypeError):
+            # If not valid JSON, treat as preset name
+            preset_name = config
+            preset_path = safe_join(CONFIG_FILES_LOCATION, f"{preset_name}.json")
+            if preset_path and os.path.exists(preset_path):
+                try:
+                    with open(preset_path, "r", encoding="utf-8") as f:
+                        config = json.load(f)
+                except (json.JSONDecodeError, IOError) as e:
+                    log.error(f"Failed to load preset '{preset_name}': {e}")
+                    return {
+                        "success": False,
+                        "error": f"Erro ao carregar preset '{preset_name}'",
+                    }
+            else:
+                return {
+                    "success": False,
+                    "error": f"Preset '{preset_name}' não existe",
+                }
+    else:
+        config = None
+
+    # Apply compression overrides if provided (from UI controls)
+    if config is not None and isinstance(config, dict):
+        if compress_override is not None:
+            config["compress"] = compress_override.lower() == "true"
 
     doc_id = generate_random_uuid()[:9]
     doc_path = f"{API_TEMP_PATH}/{doc_id}"
@@ -1270,6 +1884,7 @@ def api_perform_ocr():
             {
                 "type": "file",
                 "creation": get_current_time(),
+                "original_filename": file.filename,
                 "extension": (
                     extension if extension.lower() in ALLOWED_EXTENSIONS else "other"
                 ),
@@ -1330,11 +1945,38 @@ def api_get_result():
         f"Result is {data.get(type)} at /_export/_{type}.{RESULT_TYPE_TO_EXTENSION[type]}"
     )
 
-    if not data.get(type, {}).get("complete", False):
+    # For uncompressed PDFs, check the base type (pdf or pdf_indexed) for completion status
+    base_type = type.replace("_uncompressed", "")
+    if not data.get(base_type, {}).get("complete", False):
         abort(HTTPStatus.NOT_FOUND)
 
+    file_extension = RESULT_TYPE_TO_EXTENSION[type]
+    
+    # Handle uncompressed PDF files which have different file paths
+    if type == "pdf_uncompressed":
+        doc_basename = data.get("original_filename", doc_id)
+        if "." in doc_basename:
+            doc_basename = doc_basename.rsplit(".", 1)[0]
+        internal_filename = f"_export/{doc_basename}_uncompressed.pdf"
+    elif type == "pdf_indexed_uncompressed":
+        doc_basename = data.get("original_filename", doc_id)
+        if "." in doc_basename:
+            doc_basename = doc_basename.rsplit(".", 1)[0]
+        internal_filename = f"_export/{doc_basename}_indexed_uncompressed.pdf"
+    else:
+        internal_filename = f"_export/_{type}.{file_extension}"
+    
+    # Get original filename from metadata, use doc_id as fallback
+    original_name = data.get("original_filename", doc_id)
+    # Remove extension from original name if present
+    if "." in original_name:
+        original_name = original_name.rsplit(".", 1)[0]
+    
+    # Create download filename with original name + type suffix + extension
+    download_filename = f"{original_name}_{type}.{file_extension}"
+
     return send_from_directory(
-        doc_path, f"_export/_{type}.{RESULT_TYPE_TO_EXTENSION[type]}"
+        doc_path, internal_filename, as_attachment=True, download_name=download_filename
     )
 
 
@@ -1619,6 +2261,54 @@ def save_ocr_config():
     return {"success": True, "message": message}
 
 
+@app.route("/admin/get-folder-concurrency", methods=["GET"])
+@auth_required("token", "session")
+@roles_required("Admin")
+def get_folder_concurrency():
+    """Get current folder concurrency settings."""
+    from src.utils.system_settings import get_system_settings
+    
+    settings = get_system_settings()
+    return {
+        "success": True,
+        "max_concurrent_folders": settings.get("max_concurrent_folders", 1),
+        "active_count": len(settings.get("active_folders", [])),
+        "queued_count": len(settings.get("queued_folders", []))
+    }
+
+
+@app.route("/admin/set-folder-concurrency", methods=["POST"])
+@auth_required("token", "session")
+@roles_required("Admin")
+def set_folder_concurrency():
+    """Set maximum concurrent folder OCR operations."""
+    from src.utils.system_settings import update_system_setting
+    
+    data = request.json
+    if "max_concurrent_folders" not in data:
+        return bad_request("Missing parameter 'max_concurrent_folders'")
+    
+    max_concurrent = data["max_concurrent_folders"]
+    try:
+        max_concurrent = int(max_concurrent)
+        if max_concurrent < 1:
+            return {
+                "success": False,
+                "message": "Must be at least 1"
+            }
+        
+        update_system_setting("max_concurrent_folders", max_concurrent)
+        return {
+            "success": True,
+            "message": "Folder concurrency limit updated successfully"
+        }
+    except ValueError:
+        return {
+            "success": False,
+            "message": "Must be a valid integer"
+        }
+
+
 @app.route("/admin/delete-config", methods=["POST"])
 @auth_required("token", "session")
 @roles_required("Admin")
@@ -1646,6 +2336,613 @@ def delete_ocr_config():
 
     os.remove(config_path)
     return {"success": True, "message": "Configuração apagada."}
+
+
+@app.route("/queue-status", methods=["GET"])
+def get_queue_status():
+    """
+    Get current queue status for OCR tasks.
+    Returns information about active, scheduled, and reserved tasks.
+    """
+    try:
+        from celery import current_app
+        
+        # Get Celery inspect instance
+        inspect = celery.control.inspect()
+        
+        # Get active tasks (currently being processed)
+        active_tasks = inspect.active()
+        
+        # Get reserved tasks (queued, waiting to be processed)
+        reserved_tasks = inspect.reserved()
+        
+        # Get scheduled tasks (delayed/scheduled for future)
+        scheduled_tasks = inspect.scheduled()
+        
+        # Count tasks by type
+        def count_tasks_by_name(tasks_dict):
+            counts = {}
+            total = 0
+            if tasks_dict:
+                for worker, task_list in tasks_dict.items():
+                    for task in task_list:
+                        task_name = task.get('name', 'unknown')
+                        counts[task_name] = counts.get(task_name, 0) + 1
+                        total += 1
+            return counts, total
+        
+        active_counts, active_total = count_tasks_by_name(active_tasks)
+        reserved_counts, reserved_total = count_tasks_by_name(reserved_tasks)
+        scheduled_counts, scheduled_total = count_tasks_by_name(scheduled_tasks)
+        
+        # Get documents in "queued" state (waiting for sequential processing)
+        queued_files = []
+        # Get documents currently being processed (for cancel feature)
+        processing_files = []
+        
+        if os.path.exists(FILES_PATH):
+            # First pass: collect all queued files
+            queued_file_data = []
+            for root, dirs, files in os.walk(FILES_PATH):
+                if "_data.json" in files:
+                    data_file = os.path.join(root, "_data.json")
+                    try:
+                        data = get_data(data_file)
+                        status_stage = data.get("status", {}).get("stage", "")
+                        status_message = data.get("status", {}).get("message", "")
+                        
+                        if status_stage == "queued":
+                            basename = get_file_basename(root)
+                            queued_file_data.append({
+                                'name': basename,
+                                'path': root.replace(FILES_PATH, "").strip("/"),
+                                'root': root,
+                                'message': status_message
+                            })
+                        
+                        # Also track currently processing files (ocr, compressing, exporting)
+                        elif status_stage in ["ocr", "compressing", "exporting"]:
+                            basename = get_file_basename(root)
+                            percentage = data.get("status", {}).get("percentage", 0)
+                            
+                            processing_files.append({
+                                'name': basename,
+                                'path': root.replace(FILES_PATH, "").strip("/"),
+                                'stage': status_stage,
+                                'message': status_message,
+                                'percentage': percentage
+                            })
+                    except Exception as e:
+                        continue
+            
+            # Second pass: Group queued files by parent folder and dynamically recalculate positions
+            # This ensures positions update as files complete (e.g., 3/4 → 2/3 after first file finishes)
+            from collections import defaultdict
+            folder_groups = defaultdict(list)
+            
+            for file_data in queued_file_data:
+                # Get parent folder path (everything except the filename)
+                parent_folder = os.path.dirname(file_data['root'])
+                folder_groups[parent_folder].append(file_data)
+            
+            # Assign dynamic positions within each folder group
+            for parent_folder, files in folder_groups.items():
+                total_in_folder = len(files)
+                # Sort by original message to preserve order
+                files_sorted = sorted(files, key=lambda x: x['message'])
+                
+                for idx, file_data in enumerate(files_sorted, 1):
+                    queued_files.append({
+                        'name': file_data['name'],
+                        'path': file_data['path'],
+                        'position': f"{idx}/{total_in_folder}",
+                        'message': file_data['message']
+                    })
+        
+        # Sort queued files by position if available
+        queued_files.sort(key=lambda x: int(x['position'].split('/')[0]) if x.get('position') else 999)
+        # Sort processing files by percentage (showing highest progress first)
+        processing_files.sort(key=lambda x: x.get('percentage', 0), reverse=True)
+        
+        # Get folder queue information from system settings
+        from src.utils.system_settings import get_system_settings
+        folder_queue_info = {'active_folders': [], 'queued_folders': []}
+        try:
+            settings = get_system_settings()
+            active_folders = settings.get("active_folders", [])
+            queued_folders = settings.get("queued_folders", [])
+            
+            # Format active folders for display
+            for folder in active_folders:
+                folder_path = folder.get("path", "")
+                folder_name = os.path.basename(folder_path) if folder_path else "Unknown"
+                started_at = folder.get("started_at", 0)
+                duration = int(time.time() - started_at) if started_at else 0
+                
+                folder_queue_info['active_folders'].append({
+                    'id': folder.get('id', ''),
+                    'name': folder_name,
+                    'path': folder_path.replace(FILES_PATH, "").strip("/"),
+                    'duration_seconds': duration
+                })
+            
+            # Format queued folders for display
+            for idx, folder in enumerate(queued_folders, 1):
+                folder_path = folder.get("path", "")
+                folder_name = os.path.basename(folder_path) if folder_path else "Unknown"
+                files_count = len(folder.get("files_list", []))
+                queued_at = folder.get("queued_at", 0)
+                wait_time = int(time.time() - queued_at) if queued_at else 0
+                
+                folder_queue_info['queued_folders'].append({
+                    'id': folder.get('id', ''),
+                    'name': folder_name,
+                    'path': folder_path.replace(FILES_PATH, "").strip("/"),
+                    'position': idx,
+                    'files_count': files_count,
+                    'wait_time_seconds': wait_time
+                })
+        except Exception as e:
+            log.warning(f"Could not get folder queue info: {e}")
+        
+        # Get worker stats
+        stats = inspect.stats()
+        worker_info = []
+        if stats:
+            for worker_name, worker_stats in stats.items():
+                worker_info.append({
+                    'name': worker_name,
+                    'pool': worker_stats.get('pool', {}).get('implementation', 'unknown'),
+                    'max_concurrency': worker_stats.get('pool', {}).get('max-concurrency', 0),
+                })
+        
+        return {
+            'success': True,
+            'queue': {
+                'active': {
+                    'total': active_total,
+                    'by_task': active_counts,
+                },
+                'reserved': {
+                    'total': reserved_total,
+                    'by_task': reserved_counts,
+                },
+                'scheduled': {
+                    'total': scheduled_total,
+                    'by_task': scheduled_counts,
+                },
+            },
+            'workers': worker_info,
+            'total_pending': reserved_total + scheduled_total,
+            'queued_files': queued_files,
+            'processing_files': processing_files,
+            'folder_queue': folder_queue_info,
+        }
+    except Exception as e:
+        import logging as log
+        log.error(f"Error getting queue status: {e}")
+        return {
+            'success': False,
+            'error': str(e),
+            'queue': {
+                'active': {'total': 0, 'by_task': {}},
+                'reserved': {'total': 0, 'by_task': {}},
+                'scheduled': {'total': 0, 'by_task': {}},
+            },
+            'workers': [],
+            'total_pending': 0,
+            'queued_files': [],
+            'processing_files': [],
+        }
+
+
+@app.route("/cancel-ocr", methods=["POST"])
+def cancel_ocr():
+    """
+    Cancel OCR processing for a document and move to the next file in queue.
+    Expects JSON body with 'files_path' parameter.
+    """
+    import logging as log
+    
+    try:
+        data = request.get_json()
+        files_path = data.get("files_path")
+        
+        if not files_path:
+            return jsonify({
+                'success': False,
+                'error': 'files_path is required'
+            }), 400
+        
+        # Convert relative path to absolute if needed
+        if not files_path.startswith(FILES_PATH):
+            files_path = os.path.join(FILES_PATH, files_path.strip("/"))
+        
+        data_file = os.path.join(files_path, "_data.json")
+        
+        if not os.path.exists(data_file):
+            return jsonify({
+                'success': False,
+                'error': 'Document not found'
+            }), 404
+        
+        doc_data = get_data(data_file)
+        
+        basename = get_file_basename(files_path)
+        log.warning(f"🚫 CANCEL REQUEST received for {basename}, current status: {doc_data.get('status', {}).get('stage', 'unknown')}")
+        
+        # Clear OCR results from the cancelled OCR, but KEEP the _pages directory
+        # so the document can be re-OCR'd without re-uploading
+        ocr_results_path = os.path.join(files_path, "_ocr_results")
+        if os.path.exists(ocr_results_path):
+            shutil.rmtree(ocr_results_path, ignore_errors=True)
+            os.makedirs(ocr_results_path, exist_ok=True)
+        
+        # Clear outputs from cancelled OCR
+        outputs_path = files_path.replace("_files", "_outputs")
+        if os.path.exists(outputs_path):
+            for item in os.listdir(outputs_path):
+                item_path = os.path.join(outputs_path, item)
+                if os.path.isfile(item_path):
+                    try:
+                        os.remove(item_path)
+                    except:
+                        pass
+        
+        # Set to "cancelled" to signal running tasks to abort
+        doc_data["status"] = {
+            "stage": "cancelled",
+            "message": "Cancelado pelo utilizador",
+        }
+        # Clear percentage
+        if "percentage" in doc_data.get("status", {}):
+            del doc_data["status"]["percentage"]
+        
+        update_json_file(data_file, doc_data)
+        
+        log.warning(f"🚫 {basename}: Status set to CANCELLED, written to {data_file}")
+        
+        # Verify it was written
+        verification_data = get_data(data_file)
+        log.warning(f"🚫 {basename}: Verification read shows stage={verification_data.get('status', {}).get('stage', 'unknown')}")
+        
+        # Revoke all queued/running Celery tasks for this document
+        log.warning(f"🚫 {basename}: Revoking Celery tasks...")
+        revoked_count = 0
+        try:
+            from celery import current_app
+            inspect = current_app.control.inspect()
+            
+            # Get all active, reserved (queued), and scheduled tasks
+            active_tasks = inspect.active()
+            reserved_tasks = inspect.reserved()
+            scheduled_tasks = inspect.scheduled()
+            
+            log.warning(f"🚫 {basename}: Inspecting tasks - active={active_tasks is not None}, reserved={reserved_tasks is not None}, scheduled={scheduled_tasks is not None}")
+            
+            # Collect task IDs that match this document
+            tasks_to_revoke = []
+            
+            for task_dict in [active_tasks, reserved_tasks, scheduled_tasks]:
+                if task_dict:
+                    for worker, tasks in task_dict.items():
+                        for task in tasks:
+                            task_kwargs = task.get('kwargs', {})
+                            task_files_path = task_kwargs.get('files_path', '')
+                            
+                            # Check if this task belongs to the document being cancelled
+                            if task_files_path == files_path:
+                                tasks_to_revoke.append(task['id'])
+                                log.warning(f"🚫 {basename}: Found task to revoke: {task['name']} (ID: {task['id'][:8]}...)")
+            
+            # Revoke all matching tasks
+            if tasks_to_revoke:
+                for task_id in tasks_to_revoke:
+                    current_app.control.revoke(task_id, terminate=True, signal='SIGKILL')
+                    revoked_count += 1
+                log.warning(f"🚫 {basename}: Revoked {revoked_count} Celery task(s)")
+            else:
+                log.warning(f"🚫 {basename}: No matching tasks found to revoke")
+                
+        except Exception as revoke_error:
+            log.warning(f"🚫 {basename}: Error revoking tasks: {revoke_error}")
+        
+        # Note: We do NOT automatically reset the document back to "post-upload".
+        # The document will remain in "cancelled" state until:
+        # - User manually triggers OCR again (which will reset it)
+        # - For folder queues, the monitor task will handle it
+        # This prevents the batch coordinator from continuing to process after reset.
+        
+        return jsonify({
+            'success': True,
+            'message': 'OCR cancelled successfully',
+            'revoked_tasks': revoked_count
+        })
+        
+    except Exception as e:
+        log.error(f"Error cancelling OCR: {e}")
+        return jsonify({
+            'success': False,
+            'error': str(e)
+        }), 500
+
+
+@app.route("/cancel-folder-ocr", methods=["POST"])
+def cancel_folder_ocr():
+    """
+    Cancel OCR processing for an entire folder and all its documents.
+    Expects JSON body with 'files_path' parameter (folder path).
+    """
+    import logging as log
+    
+    try:
+        data = request.get_json()
+        files_path = data.get("files_path")
+        
+        if not files_path:
+            return jsonify({
+                'success': False,
+                'error': 'files_path is required'
+            }), 400
+        
+        # Convert relative path to absolute if needed
+        if not files_path.startswith(FILES_PATH):
+            files_path = os.path.join(FILES_PATH, files_path.strip("/"))
+        
+        folder_data_file = os.path.join(files_path, "_data.json")
+        
+        if not os.path.exists(folder_data_file):
+            return jsonify({
+                'success': False,
+                'error': 'Folder not found'
+            }), 404
+        
+        folder_data = get_data(folder_data_file)
+        
+        # Verify this is a folder
+        if folder_data.get("type") != "folder":
+            return jsonify({
+                'success': False,
+                'error': 'Path is not a folder'
+            }), 400
+        
+        basename = get_file_basename(files_path)
+        log.warning(f"🚫 CANCEL FOLDER REQUEST received for {basename}")
+        
+        # Find all documents in the folder (they're stored directly in the folder, not in _files subdir)
+        documents = []
+        if os.path.exists(files_path):
+            for item in os.listdir(files_path):
+                item_path = os.path.join(files_path, item)
+                # Skip system files and check only directories
+                if os.path.isdir(item_path) and not item.startswith("_"):
+                    item_data_file = os.path.join(item_path, "_data.json")
+                    if os.path.exists(item_data_file):
+                        try:
+                            item_data = get_data(item_data_file)
+                            if item_data.get("type") == "file":
+                                documents.append((item_path, item_data_file, item_data))
+                        except:
+                            pass
+        
+        log.warning(f"🚫 {basename}: Found {len(documents)} document(s) to cancel")
+        
+        # Cancel each document
+        cancelled_count = 0
+        for doc_path, doc_data_file, doc_data in documents:
+            try:
+                doc_basename = get_file_basename(doc_path)
+                current_stage = doc_data.get("status", {}).get("stage", "")
+                
+                # Cancel if it's currently being processed, queued, waiting, or exporting
+                if current_stage in ("ocr", "queued", "export", "waiting", "compressing"):
+                    log.warning(f"🚫 {doc_basename}: Cancelling (stage: {current_stage})")
+                    
+                    # Clear OCR results
+                    ocr_results_path = os.path.join(doc_path, "_ocr_results")
+                    if os.path.exists(ocr_results_path):
+                        shutil.rmtree(ocr_results_path, ignore_errors=True)
+                        os.makedirs(ocr_results_path, exist_ok=True)
+                    
+                    # Clear outputs
+                    outputs_path = doc_path.replace("_files", "_outputs")
+                    if os.path.exists(outputs_path):
+                        for item in os.listdir(outputs_path):
+                            item_path = os.path.join(outputs_path, item)
+                            if os.path.isfile(item_path):
+                                try:
+                                    os.remove(item_path)
+                                except:
+                                    pass
+                    
+                    # Set to cancelled
+                    doc_data["status"] = {
+                        "stage": "cancelled",
+                        "message": "Cancelado pelo utilizador (pasta cancelada)",
+                    }
+                    if "percentage" in doc_data.get("status", {}):
+                        del doc_data["status"]["percentage"]
+                    
+                    update_json_file(doc_data_file, doc_data)
+                    cancelled_count += 1
+                else:
+                    log.warning(f"🚫 {doc_basename}: Skipping (stage: {current_stage}, not cancellable)")
+            except Exception as e:
+                log.error(f"🚫 Error cancelling document {doc_basename}: {e}")
+        
+        log.warning(f"🚫 {basename}: Cancelled {cancelled_count} document(s)")
+        
+        # Remove folder from active_folders and queued_folders
+        from src.utils.system_settings import get_system_settings, update_system_setting, remove_active_folder
+        
+        try:
+            settings = get_system_settings()
+            
+            # Remove from active folders
+            active_folders = settings.get("active_folders", [])
+            removed_from_active = False
+            for folder_entry in active_folders[:]:
+                if folder_entry.get("path") == files_path or folder_entry.get("path") == files_path.replace(FILES_PATH + "/", ""):
+                    folder_id = folder_entry.get("id")
+                    remove_active_folder(folder_id)
+                    removed_from_active = True
+                    log.warning(f"🚫 {basename}: Removed from active_folders [folder_id: {folder_id}]")
+                    break
+            
+            # Remove from queued folders
+            queued_folders = settings.get("queued_folders", [])
+            new_queued = []
+            removed_from_queue = False
+            for folder_entry in queued_folders:
+                if folder_entry.get("path") == files_path or folder_entry.get("path") == files_path.replace(FILES_PATH + "/", ""):
+                    removed_from_queue = True
+                    log.warning(f"🚫 {basename}: Removed from queued_folders")
+                else:
+                    new_queued.append(folder_entry)
+            
+            if removed_from_queue:
+                update_system_setting("queued_folders", new_queued)
+            
+            # Revoke all Celery tasks for this folder
+            log.warning(f"🚫 {basename}: Revoking Celery tasks...")
+            revoked_count = 0
+            folder_id_to_check = None
+            
+            # Store folder_id if we found it
+            if removed_from_active:
+                # folder_id was set in the loop above
+                folder_id_to_check = folder_id
+            
+            try:
+                from celery import current_app
+                inspect = current_app.control.inspect()
+                
+                # Get all active, reserved, and scheduled tasks
+                active_tasks = inspect.active()
+                reserved_tasks = inspect.reserved()
+                scheduled_tasks = inspect.scheduled()
+                
+                log.warning(f"🚫 {basename}: Checking active={active_tasks is not None}, reserved={reserved_tasks is not None}, scheduled={scheduled_tasks is not None}")
+                
+                # Collect task IDs that match this folder
+                tasks_to_revoke = []
+                
+                for task_dict in [active_tasks, reserved_tasks, scheduled_tasks]:
+                    if task_dict:
+                        for worker_name, tasks in task_dict.items():
+                            for task in tasks:
+                                task_kwargs = task.get('kwargs', {})
+                                task_name = task.get('name', '')
+                                
+                                # Check if task belongs to this folder or any of its documents
+                                task_files_path = task_kwargs.get('files_path', '')
+                                task_folder_id = task_kwargs.get('folder_id', '')
+                                
+                                # Match by:
+                                # 1. files_path starts with folder path (any document in folder)
+                                # 2. folder_id matches
+                                # 3. Task name is a folder coordination task (monitor, sequential)
+                                should_revoke = False
+                                if task_files_path and task_files_path.startswith(files_path):
+                                    should_revoke = True
+                                    log.warning(f"🚫 {basename}: Task matches by path: {task_name}")
+                                elif task_folder_id and folder_id_to_check and task_folder_id == folder_id_to_check:
+                                    should_revoke = True
+                                    log.warning(f"🚫 {basename}: Task matches by folder_id: {task_name}")
+                                
+                                if should_revoke:
+                                    tasks_to_revoke.append(task['id'])
+                                    log.warning(f"🚫 {basename}: Marking task for revocation: {task_name} (ID: {task['id'][:8]}...)")
+                
+                # Revoke all matching tasks
+                if tasks_to_revoke:
+                    for task_id in tasks_to_revoke:
+                        current_app.control.revoke(task_id, terminate=True, signal='SIGKILL')
+                        revoked_count += 1
+                    log.warning(f"🚫 {basename}: Revoked {revoked_count} Celery task(s)")
+                else:
+                    log.warning(f"🚫 {basename}: No matching tasks found to revoke")
+                    
+            except Exception as revoke_error:
+                log.warning(f"🚫 {basename}: Error revoking tasks: {revoke_error}")
+            
+        except Exception as e:
+            log.error(f"🚫 {basename}: Error managing folder queue: {e}")
+        
+        return jsonify({
+            'success': True,
+            'message': 'Folder OCR cancelled successfully',
+            'cancelled_documents': cancelled_count,
+            'revoked_tasks': revoked_count
+        })
+        
+    except Exception as e:
+        log.error(f"Error cancelling folder OCR: {e}")
+        return jsonify({
+            'success': False,
+            'error': str(e)
+        }), 500
+
+
+@app.route("/remove-from-queue", methods=["POST"])
+def remove_from_queue():
+    """
+    Remove a document from the sequential processing queue.
+    Expects JSON body with 'files_path' parameter.
+    This only works for documents in "queued" status (not yet started).
+    """
+    try:
+        data = request.get_json()
+        files_path = data.get("files_path")
+        
+        if not files_path:
+            return jsonify({
+                'success': False,
+                'error': 'files_path is required'
+            }), 400
+        
+        # Convert relative path to absolute if needed
+        if not files_path.startswith(FILES_PATH):
+            files_path = os.path.join(FILES_PATH, files_path.strip("/"))
+        
+        data_file = os.path.join(files_path, "_data.json")
+        
+        if not os.path.exists(data_file):
+            return jsonify({
+                'success': False,
+                'error': 'Document not found'
+            }), 404
+        
+        # Check if document is in "queued" status
+        doc_data = get_data(data_file)
+        current_stage = doc_data.get("status", {}).get("stage", "")
+        
+        if current_stage != "queued":
+            return jsonify({
+                'success': False,
+                'error': f'Document is not in queue (current status: {current_stage})'
+            }), 400
+        
+        # Set to "removed_from_queue" so sequential processor will skip it
+        # The processor will reset it to post-upload immediately after skipping
+        doc_data["status"] = {
+            "stage": "removed_from_queue",
+            "message": "Removido da fila",
+        }
+        update_json_file(data_file, doc_data)
+        
+        return jsonify({
+            'success': True,
+            'message': 'Document removed from queue'
+        })
+        
+    except Exception as e:
+        import logging as log
+        log.error(f"Error removing from queue: {e}")
+        return jsonify({
+            'success': False,
+            'error': str(e)
+        }), 500
 
 
 @app.route("/admin/flower/", defaults={"fullpath": ""}, methods=["GET", "POST"])
@@ -1693,8 +2990,28 @@ def proxy_flower(fullpath):
 #####################################
 # MAIN
 #####################################
+# Create the three main directories for the new structure
+if not os.path.exists(f"./{INPUTS_PATH}/"):
+    os.mkdir(f"./{INPUTS_PATH}/")
+
 if not os.path.exists(f"./{FILES_PATH}/"):
     os.mkdir(f"./{FILES_PATH}/")
+
+# Create root _data.json for _files if it doesn't exist
+if not os.path.exists(f"./{FILES_PATH}/_data.json"):
+    with open(f"./{FILES_PATH}/_data.json", "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "type": "folder",
+                "creation": get_current_time(),
+            },
+            f,
+            indent=2,
+            ensure_ascii=False,
+        )
+
+if not os.path.exists(f"./{OUTPUTS_PATH}/"):
+    os.mkdir(f"./{OUTPUTS_PATH}/")
 
 if not os.path.exists(f"./{TEMP_PATH}/"):
     os.mkdir(f"./{TEMP_PATH}/")
